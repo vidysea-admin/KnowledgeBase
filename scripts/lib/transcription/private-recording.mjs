@@ -189,7 +189,8 @@ const silenceFail = message => { throw new Error(message); };
 
 /** Silent intervals of the (already hashed) audio file; throws on ANY ffmpeg/parse doubt, so callers fail closed. */
 export function detectSilentIntervals(audioPath, { durationSeconds, spawn = childProcess.spawnSync } = {}) {
-  if (typeof audioPath !== "string" || !audioPath || !Number.isFinite(durationSeconds) || durationSeconds <= 0 || typeof spawn !== "function") silenceFail("Invalid silence detection input");
+  // D-267 review A: ffmpeg prints the input path raw; a control character in it could inject a fake "Stream mapping:" + silence.
+  if (typeof audioPath !== "string" || !audioPath || /[\x00-\x1f\x7f]/.test(audioPath) || !Number.isFinite(durationSeconds) || durationSeconds <= 0 || typeof spawn !== "function") silenceFail("Invalid silence detection input");
   const r = spawn("ffmpeg", ["-hide_banner", "-nostdin", "-nostats", "-i", audioPath, "-map", "0:a:0", "-map_metadata", "-1", "-vn", "-sn", "-dn",
     "-af", `silencedetect=noise=${SILENCE_NOISE_DB}dB:d=${SILENCE_MIN_SECONDS}`, "-f", "null", "-"],
   { encoding: "utf8", timeout: 30 * 60 * 1000, maxBuffer: 64 * 1024 * 1024, windowsHide: true });
@@ -197,11 +198,12 @@ export function detectSilentIntervals(audioPath, { durationSeconds, spawn = chil
   // Line-anchored only: ffmpeg echoes (forgeable) metadata as indented ": ..." continuation lines; only lines the filter
   // itself logs count, a second audio stream (unmeasured speech) refuses, and -map_metadata -1 drops output tags.
   const lines = r.stderr.split(/\r?\n/), at = lines.indexOf("Stream mapping:");
-  if (at < 0 || lines.slice(0, at).filter(l => /^\s*Stream #0:\d+.*?: Audio:/.test(l)).length !== 1) silenceFail("silence detection needs exactly one audio stream");
+  if (at < 0 || lines.lastIndexOf("Stream mapping:") !== at || lines.slice(0, at).filter(l => /^\s*Stream #0:\d+.*?: Audio:/.test(l)).length !== 1) silenceFail("silence detection needs exactly one audio stream");
   // D-267: ffmpeg >= 6 logs `[Parsed_silencedetect_0 @ ..]`, ffmpeg 5.x (the hosted image) `[silencedetect @ ..]`. Silence text at
   // line start in any OTHER form fails closed (no evidence = full guard) instead of silently parsing to 0 intervals.
   const accepted = /^\[(?:Parsed_silencedetect_\d+|silencedetect) @ [^\]]+\] silence_(start|end): (-?\d+(?:\.\d+)?(?:e[-+]?\d+)?)(?: |$)/;
-  if (lines.slice(at).some(l => /^\[[^\]]*\] silence_(?:start|end):/.test(l) && !accepted.test(l))) silenceFail("unrecognised silencedetect output");
+  // Any NON-indented line mentioning silence_start/end (e.g. a "[info] " log-level prefix) must be an accepted line.
+  if (lines.slice(at).some(l => /^\S/.test(l) && /\bsilence_(?:start|end):/.test(l) && !accepted.test(l))) silenceFail("unrecognised silencedetect output");
   const intervals = []; let open = null;
   for (const m of lines.slice(at).map(l => accepted.exec(l)).filter(Boolean)) {
     const value = Number(m[2]);

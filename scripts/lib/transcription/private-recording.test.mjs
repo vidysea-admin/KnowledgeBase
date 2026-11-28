@@ -344,6 +344,35 @@ test("silencedetect lines from ffmpeg 5.x parse; a forged indented copy still do
   assert.throws(() => detectSilentIntervals("x.m4a", { durationSeconds: 10, spawn: () => ({ status: 0, stderr: unknown }) }), /unrecognised silencedetect/);
   assert.equal(silenceEvidence({ audioPath: "x.m4a", audioSha256: "a".repeat(64), durationSeconds: 10,
     detect: (p, o) => detectSilentIntervals(p, { ...o, spawn: () => ({ status: 0, stderr: unknown }) }) }), null);
+  const leveled = head + "[info] [silencedetect @ 0x1] silence_start: 1\n[info] [silencedetect @ 0x1] silence_end: 9\n";
+  assert.throws(() => detectSilentIntervals("x.m4a", { durationSeconds: 10, spawn: () => ({ status: 0, stderr: leveled }) }), /unrecognised silencedetect/);
+});
+// D-267 review B: the REAL ffmpeg 5.1.9 stderr of the test-1 audio (path removed): the open silence is closed only AFTER the
+// "video:0kB audio:..." summary line.
+test("real ffmpeg 5.1 stderr of finish-line test 1 parses to its 5 silent intervals (D-267)", () => {
+  const real51 = ["Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'recording.m4a':", "  Metadata:", "    major_brand     : M4A ",
+    "  Duration: 00:20:56.01, start: 0.000000, bitrate: 7 kb/s",
+    "  Stream #0:0[0x1](eng): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, mono, fltp, 6 kb/s (default)", "    Metadata:",
+    "      handler_name    : SoundHandler", "Stream mapping:", "  Stream #0:0 -> #0:0 (aac (native) -> pcm_s16le (native))",
+    "Output #0, null, to 'pipe:':", "  Metadata:", "    encoder         : Lavf59.27.100",
+    "  Stream #0:0: Audio: pcm_s16le, 48000 Hz, mono, s16, 768 kb/s (default)",
+    "[silencedetect @ 0x5f008ba3ca00] silence_start: 1.66", "[silencedetect @ 0x5f008ba3ca00] silence_end: 283.022 | silence_duration: 281.362",
+    "[silencedetect @ 0x5f008ba3ca00] silence_start: 285.595", "[silencedetect @ 0x5f008ba3ca00] silence_end: 388.813 | silence_duration: 103.219",
+    "[silencedetect @ 0x5f008ba3ca00] silence_start: 445.772", "[silencedetect @ 0x5f008ba3ca00] silence_end: 1046.83 | silence_duration: 601.057",
+    "[silencedetect @ 0x5f008ba3ca00] silence_start: 1047.37", "[silencedetect @ 0x5f008ba3ca00] silence_end: 1167.66 | silence_duration: 120.282",
+    "[silencedetect @ 0x5f008ba3ca00] silence_start: 1168.49", "size=N/A time=00:20:56.02 bitrate=N/A speed= 872x    ",
+    "video:0kB audio:115578kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead: unknown",
+    "[silencedetect @ 0x5f008ba3ca00] silence_end: 1256.02 | silence_duration: 87.527", ""].join("\n");
+  assert.deepEqual(detectSilentIntervals("recording.m4a", { durationSeconds: 1256.009, spawn: () => ({ status: 0, stderr: real51 }) }),
+    [t(1.66, 283.022), t(285.595, 388.813), t(445.772, 1046.829), t(1047.37, 1167.66), t(1168.49, 1256.009)]);
+});
+// D-267 review A: a path with a newline (printed raw by ffmpeg) or a second "Stream mapping:" line cannot inject silence.
+test("control characters in the audio path and a duplicated Stream mapping line are refused (D-267)", () => {
+  const ok = "Input #0, wav\n  Stream #0:0: Audio: pcm\nStream mapping:\n[silencedetect @ 0x1] silence_start: 0\n[silencedetect @ 0x1] silence_end: 9\n";
+  for (const p of ["a\nb.m4a", "a\rb.m4a", "a\x00b.m4a"]) assert.throws(() => detectSilentIntervals(p, { durationSeconds: 20, spawn: () => ({ status: 0, stderr: ok }) }));
+  const injected = "Input #0, mov, from 'x'\n  Stream #0:0: Audio: aac, 48000 Hz, mono\nStream mapping:\n[silencedetect @ 0x1] silence_start: 0\n" +
+    "[silencedetect @ 0x1] silence_end: 19\n':\n  Stream #0:0: Audio: aac\nStream mapping:\n";
+  assert.throws(() => detectSilentIntervals("x.m4a", { durationSeconds: 20, spawn: () => ({ status: 0, stderr: injected }) }), /exactly one audio stream/);
 });
 // LOW: a recording that captured nothing is never complete; a single span of confirmed silence still needs no re-request.
 test("zero turns over an all-silent recording is never complete, while an all-silent span stays accepted without re-request", () => {
