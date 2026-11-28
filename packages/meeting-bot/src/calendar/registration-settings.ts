@@ -58,6 +58,10 @@ export function providerMeetingId(provider: unknown, url: unknown): string | und
   if (provider === "zoho" && registrationProviderFor(url) === "zoho") return parsed.searchParams.get("sessionId") ?? undefined;
   return undefined;
 }
+/** D-268: a provider confirmation must carry its own start, within 3 h of the registered one (an undefined start never binds). */
+export const providerStartMatches = (start: unknown, registered: string) => typeof start === "string" && Number.isFinite(Date.parse(start)) &&
+  Math.abs(Date.parse(start) - Date.parse(registered)) <= 3 * 3600000;
+
 export const validWebinarId = (provider: unknown, id: unknown) => typeof id === "string" &&
   (provider === "zoom" ? /^\d{9,12}$/.test(id) : provider === "zoho" ? /^\d{6,20}$/.test(id) : false);
 
@@ -68,6 +72,8 @@ export function createAttendanceRegistrationConfig(options: {identity: unknown; 
     if (isWatchLink(candidate.registrationUrl)) return refuse("not-meeting");
     const provider = registrationProviderFor(candidate.registrationUrl);
     if (!provider) return refuse("unsupported");
+    // D-268: held until the bot can join Zoho's personal links (isDirectWebinarJoin knows no Zoho shape): no browser opens.
+    if (provider === "zoho") return refuse("held");
     const runtime = options.runtime() as Partial<RegistrationRuntimeSettings> | undefined;
     if (!runtime || typeof runtime !== "object") return refuse("unavailable");
     if (!text(runtime.python, 4096) || !text(runtime.profileDir, 4096) || !isAbsolute(runtime.python) || !isAbsolute(runtime.profileDir)) return refuse("invalid");

@@ -107,3 +107,19 @@ test('a transient failure after launch started is not treated as pre-launch', as
   assert.equal(h.state.operations['session-a'].status, 'failed');
   assert.equal(h.state.operations['session-a'].attempts, 1);
 });
+
+test('D-268: a slow registration pass never delays join selection or a capture launch', async () => {
+  const h = prelaunchHarness({failure: new Error('unused'), failures: 0}), order = [];
+  let release; const gate = new Promise(resolve => {release = resolve; setTimeout(resolve, 1500);}); // the timer only ends a regression's wait
+  h.c.register = async () => {order.push('register-start'); await gate; order.push('register-done');};
+  const select = h.c.select; h.c.select = () => {order.push('select'); return select();};
+  h.c.execute = async () => {order.push('launch'); h.counts.launches++; release();};
+  await runSchedulerCycle(h.c);
+  assert.equal(h.counts.launches, 1);
+  assert.ok(order.indexOf('launch') < order.indexOf('register-done'), order.join(' > '));
+  assert.ok(order.indexOf('select') < order.indexOf('register-done'), order.join(' > '));
+  const failing = prelaunchHarness({failure: new Error('unused'), failures: 0});
+  failing.c.register = async () => {throw new Error('registration pass failed');};
+  await assert.rejects(runSchedulerCycle(failing.c), /registration pass failed/);
+  assert.equal(failing.counts.launches, 1, 'a failed registration pass still surfaces, after the join went ahead');
+});

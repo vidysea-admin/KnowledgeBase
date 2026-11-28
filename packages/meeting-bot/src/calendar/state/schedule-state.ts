@@ -5,7 +5,7 @@ import path from "node:path";
 import { reconcileWebinarSources, type CalendarEvent, type WebinarReconciliationState } from "../calendar-client.js";
 import type { AutoRecordCandidateInput } from "../auto-join.js";
 import { REGISTRATION_REASONS, freshRegistrationConfirmation } from "../registration-workflow.js";
-import { providerMailDomain, providerMeetingId, validWebinarId } from "../registration-settings.js";
+import { providerMailDomain, providerMeetingId, providerStartMatches, validWebinarId } from "../registration-settings.js";
 import { projectWebinarInventory, projectWebinarRegistrations, webinarSessionKey, isDirectWebinarJoin, type WebinarRegistrationAttempt } from "../auto-record-policy.js";
 export type { WebinarRegistrationAttempt } from "../auto-record-policy.js";
 
@@ -167,7 +167,7 @@ export function confirmWebinarRegistration(attempt: WebinarRegistrationAttempt, 
   if (attempt.provider && attempt.webinarId) for (const row of candidates) if (!matches.includes(row) && fresh(row) &&
     row.senderAuthenticated === true && providerMailDomain(attempt.provider, row.senderEmail) && isDirectWebinarJoin(row.meetingUrl, attempt.startTime) &&
     providerMeetingId(attempt.provider, row.meetingUrl) === attempt.webinarId &&
-    (row.startTime === undefined || Math.abs(Date.parse(row.startTime) - Date.parse(attempt.startTime)) <= 3 * 3600000)) matches.push(row);
+    providerStartMatches(row.startTime, attempt.startTime)) matches.push(row);
   if (matches.length !== 1) return undefined;
   const confirmed: WebinarRegistrationAttempt = {...attempt, phase: "confirmed", confirmationMessageId: matches[0]!.messageId,
     confirmedAt: checkedAt, meetingUrl: matches[0]!.meetingUrl};

@@ -43,6 +43,9 @@ export const REGISTRATION_SKIP_LABEL: Readonly<Record<string, string>> = {
   "login-required": "registration-needs-login", "unknown-field": "registration-needs-unknown-field",
   "missing-required-data": "registration-needs-unknown-field", "consent-required": "registration-needs-consent",
   "registration-closed": "registration-closed", "registration-unconfirmed": "registration-unconfirmed", "not-a-meeting": "not-a-meeting",
+  // D-268
+  "captcha-challenge": "registration-needs-human-check", "unknown-frame": "registration-needs-human-check",
+  "provider-not-supported": "registration-provider-held", "registered-awaiting-confirmation-mail": "registered-awaiting-confirmation-mail",
 };
 export const REGISTRATION_SKIP_MEANING: Readonly<Record<string, string>> = {
   "registration-needs-payment": "the registration page asks for payment, a card or a sign-in, so the bot did not register",
@@ -54,6 +57,9 @@ export const REGISTRATION_SKIP_MEANING: Readonly<Record<string, string>> = {
   "registration-closed": "registration for this meeting is closed",
   "registration-unconfirmed": "the bot registered but no confirmation mail with a join link arrived in time",
   "not-a-meeting": "the link is a watch page (for example YouTube), not a meeting the bot can join",
+  "registration-needs-human-check": "the registration page showed a captcha challenge or an unknown embedded frame, so it needs a human check; register by hand",
+  "registration-provider-held": "registration on this provider (Zoho) is held until the bot can join its personal links; register by hand",
+  "registered-awaiting-confirmation-mail": "the bot registered, but the page showed no webinar id, so the confirmation mail cannot be matched automatically; check the bot mailbox",
 };
 export function describeRegistrationReason(reason: unknown): string | undefined {
   const label = typeof reason === "string" && Object.hasOwn(REGISTRATION_SKIP_LABEL, reason) ? REGISTRATION_SKIP_LABEL[reason]! : undefined;

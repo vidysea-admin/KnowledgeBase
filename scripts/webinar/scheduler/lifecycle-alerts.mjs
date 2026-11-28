@@ -5,6 +5,8 @@ import {register} from 'tsx/esm/api';
 register();
 const {ALERT_KINDS, cleanBotText} = await import('../../../packages/meeting-bot/src/autojoin/bot-events.ts');
 const {readCaptureTags} = await import('../../../packages/meeting-bot/src/autojoin/capture-tags.ts');
+const {REGISTRATION_REASONS, REGISTRATION_IN_PROGRESS_REASONS} = await import('../../../packages/meeting-bot/src/calendar/registration-workflow.ts');
+const {describeRegistrationReason} = await import('../../../packages/meeting-bot/src/calendar/state/skip-describe.ts');
 const ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const REASONS = new Set(['capacity-full', 'capture-slot-unavailable', 'missed-coverage', 'missed-while-processing', 'retry-limit',
   'cancelled', 'rescheduled', 'coverage-review', 'controller-disconnected', 'privacy-controller-unavailable',
@@ -19,6 +21,16 @@ const interruptionOf = row => {
   const {n, outcome} = row.interruption ?? {}, [status, reason] = INTERRUPTION_STATE[outcome] ?? [];
   return Number.isSafeInteger(n) && n > 0 && row.status === status && row.reason === reason ? {n, outcome} : undefined;
 };
+/** D-268: a needs-registration row the registration still owns (attempt running, awaiting its mail, bound, capped or owned
+ * by another mail's attempt) is not a stop and raises nothing. A stop's detail is constant text per public reason: never a
+ * link, passcode or identity (registrationReason is one of the finite REGISTRATION_REASONS). */
+const registrationOwned = row => row.reason === 'needs-registration' && (REGISTRATION_IN_PROGRESS_REASONS.includes(row.registrationReason) ||
+  ['submitting', 'awaiting-confirmation', 'confirmed'].includes(row.registration?.phase));
+const registrationDetail = row => {
+  if (row.reason !== 'needs-registration' || !REGISTRATION_REASONS.includes(row.registrationReason)) return undefined;
+  const sentence = describeRegistrationReason(row.registrationReason);
+  return sentence ? `Registration stopped: ${sentence}.` : `Registration stopped: ${row.registrationReason}.`;
+};
 /** Identity of one alert in the durable outbox: an interruption is told apart by its number, every other alert by session and kind alone. */
 const alertKey = alert => `${alert.sessionKey}:${alert.kind}${alert.interruption ? `#${alert.interruption.n}` : ''}`;
 /** Alert delivery must never stop capture: a full per-carrier outbox sheds the least valuable entry instead of throwing. Flapping discovery alerts go first; capture-failed alerts last. */
@@ -29,6 +41,7 @@ const HANDOFF = new Set(['sent', 'duplicate', 'disabled', 'digest-queued', 'skip
 export function canonicalOperationAlert(id, row, tags = {}, event) {
   if (!ID.test(id)) return;
   const interruption = interruptionOf(row);
+  if (event !== 'capture-started' && registrationOwned(row)) return;
   const kind = event === 'capture-started' ? event : interruption ? 'capture-failed' : row.status === 'ready' ? 'capture-done'
     : row.status === 'failed' ? 'capture-failed' : row.status === 'action_required' ? row.stopDisposition ? 'capture-stopped-early' : 'capture-failed'
     : row.status === 'queued' && ['capacity-full', 'capture-slot-unavailable'].includes(row.reason) ? 'coverage-deferred' : undefined;
@@ -40,7 +53,7 @@ export function canonicalOperationAlert(id, row, tags = {}, event) {
     careerGuidance, testData,
     ...(kind === 'capture-done' ? {outputPath: `data/toc-migrated/${id}`} : {}),
     ...(interruption && kind === 'capture-failed' ? {interruption} : {}),
-    ...(row.reason || row.reason === '' ? {detail: reasonName(row.reason) ? `Coverage: ${reasonName(row.reason)}.` : 'Coverage requires review.'} : {})};
+    ...(row.reason || row.reason === '' ? {detail: registrationDetail(row) ?? (reasonName(row.reason) ? `Coverage: ${reasonName(row.reason)}.` : 'Coverage requires review.')} : {})};
 }
 
 export function createCanonicalAlerts({state, tenantId, autojoin, flush, assertOwned, save, enqueueNotification, log, now}) {

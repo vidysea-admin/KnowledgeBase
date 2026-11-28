@@ -90,3 +90,13 @@ test('flag on: deny rules or a mode other than all stop registration before any 
     assert.equal(row.registrationReason, 'scope-denied'); assert.equal(row.registration, undefined);
   }, {LKB_ATTENDANCE_REGISTRATION: '1'});
 });
+
+test('D-268: a forward with the same registration page (other message, other thread) registers once, across ticks', () => fixture(async f => {
+  const forward = {...invite, messageId: 'forward', threadId: 'forward-thread', registrationUrl: `${ZOOM}?utm_source=forward`};
+  f.mails.rows = [invite, forward];
+  await runPipelineTick(f.deps, true); await runPipelineTick(f.deps, true);
+  assert.equal(f.registrations.length, 1);
+  const rows = Object.values(f.state().operations).filter(row => row.reason === 'needs-registration');
+  assert.equal(rows.filter(row => row.registration).length, 1);
+  assert.ok(rows.filter(row => !row.registration).every(row => row.registrationReason === 'registration-in-progress'), JSON.stringify(rows.map(r => r.registrationReason)));
+}, {LKB_ATTENDANCE_REGISTRATION: '1'}));

@@ -377,3 +377,20 @@ test('acquireDiscovery with a full outbox does not throw and keeps the dropped c
   assert.doesNotThrow(() => f.alerts.acquireDiscovery({calendar: {status: 'healthy', checkedAt: NOW, lastSuccessAt: NOW}, gmail: {status: 'healthy', checkedAt: NOW}}));
   assert.ok(state.discovery.calendar.schedulerAlertsDropped >= 4); assert.ok(state.discovery.calendar.schedulerAlertOutbox.length <= 8);
 });
+
+test('D-268: a registration-owned row raises no alert; a registration stop names its exact reason, with no link or identity', () => {
+  const reg = (registrationReason, phase) => ({...row('action_required'), reason: 'needs-registration', registrationReason,
+    ...(phase ? {registration: {phase, registrationUrl: 'https://us02web.zoom.us/webinar/register/WN_fixture', organizerEmail: 'host@example.org'}} : {})});
+  for (const [reason, phase] of [['registration-in-progress'], ['registration-capped'], ['confirmation-pending', 'submitting'],
+    ['registered-awaiting-confirmation-mail', 'awaiting-confirmation'], [undefined, 'confirmed']])
+    assert.equal(canonicalOperationAlert('session-a', reg(reason, phase)), undefined, `${reason} ${phase}`);
+  const challenge = canonicalOperationAlert('session-a', reg('captcha-challenge', 'action_required'));
+  assert.equal(challenge.kind, 'capture-failed');
+  assert.match(challenge.detail, /^Registration stopped: registration-needs-human-check .*register by hand/);
+  assert.equal(canonicalOperationAlert('session-b', {...reg('captcha-challenge', 'action_required'), title: 'Other'}).detail, challenge.detail, 'constant per reason');
+  assert.match(canonicalOperationAlert('session-a', reg('registration-unconfirmed', 'action_required')).detail, /^Registration stopped: registration-unconfirmed /);
+  assert.equal(canonicalOperationAlert('session-a', reg('browser-failure', 'uncertain')).detail, 'Registration stopped: browser-failure.');
+  for (const reason of ['captcha-challenge', 'payment-required', 'phone-required', 'registered-awaiting-confirmation-mail', 'provider-not-supported'])
+    assert.doesNotMatch(canonicalOperationAlert('session-a', reg(reason, 'action_required')).detail, /https?:|zoom\.us|@|WN_/, reason);
+  assert.equal(canonicalOperationAlert('session-a', reg('private-secret')).detail, 'Coverage: needs-registration.', 'unknown values never reach the mail');
+});

@@ -48,8 +48,9 @@ export async function runSchedulerCycle(c) {
   if (stopped()) return;
   if (pool && await deps.refreshSchedulerPolicy() !== true) return;
   if (stopped()) return;
-  await c.register(acquired);
-  if (stopped()) return;
+  // D-268: the registration pass (it may open browsers) runs alongside join selection and dispatch, never ahead of them;
+  // it is awaited before the refusal rows below, so a row it owns is never first written as a bare needs-registration.
+  const registering = Promise.resolve().then(() => c.register(acquired)).then(() => undefined, error => ({error}));
   let selection = select();
   // Also call on empty selections: rule degradation/recovery must remain visible.
   if (deps.applyJoinRules) selection = await deps.applyJoinRules(selection, {readOnly: false, now: now(), selectWithRules: select, remote: Boolean(deps.calendarAttendance)});
@@ -200,6 +201,9 @@ export async function runSchedulerCycle(c) {
     update(id, {status: 'queued', reason: undefined, title: item.title, startTime: item.startTime, endTime: item.endTime, ...topic});
     if (pool) pool.start(id, slot, capture); else await capture();
   }
+  const registered = await registering;
+  if (registered) throw registered.error;
+  if (stopped()) return;
   for (const skipped of [...selection.skipped, ...select().skipped]) {
     if (['cancelled', 'past'].includes(skipped.reason) && state.operations[skipped.sessionKey]?.status === 'queued')
       update(skipped.sessionKey, {status: 'action_required', reason: skipped.reason === 'past' ? 'missed-coverage' : 'cancelled'});

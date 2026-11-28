@@ -150,3 +150,116 @@ test("reconciliation binds the provider confirmation, resolves the invite to the
   assert.equal(prepared.candidates.some(c => c.id === confirmation.id), false);
   assert.equal(Object.values(prepared.state.operations).find(r => r.registration)?.registration.phase, "confirmed");
 });
+
+// ---- D-268 R1 fix cycle 1 ----
+function many(rows: AutoRecordCandidateInput[]) {
+  const f = fixture(rows[0]);
+  f.input.candidates = rows;
+  f.input.acquisition = reconcileWebinarSources({tenantId: "fixture", checkedAt: NOW, calendarEvents: [], candidates: rows,
+    acquisition: {complete: true, historyComplete: true}});
+  return f;
+}
+const nth = (n: number, change: Partial<AutoRecordCandidateInput> = {}) => ({...invite, id: `invite-${n}`, messageId: `original-${n}`,
+  threadId: `thread-${n}`, registrationUrl: `https://us02web.zoom.us/webinar/register/WN_fixture${n}`,
+  senderEmail: `host@organizer${n}.example`, senderDomain: `organizer${n}.example`, ...change}) as AutoRecordCandidateInput;
+const wide = {perTick: 10, perSenderDomainPerDay: 2, perProviderPerDay: 100};
+
+test("registrations are capped per tick, per sender domain and per provider per day, before any browser", async () => {
+  const sixty = many(Array.from({length: 60}, (_, n) => nth(n)));
+  await runWebinarRegistrations(sixty.input);
+  assert.ok(sixty.calls.length <= 3, `60 candidates => ${sixty.calls.length} register calls`);
+  assert.equal(sixty.calls.length, 2, "the provider bound (2 per day) holds first for Zoom");
+  const capped = Object.values(sixty.state.operations).filter(r => r.registrationReason === "registration-capped");
+  assert.equal(capped.length, 58); assert.ok(capped.every(r => r.registration === undefined), "a capped candidate has no attempt and stays retryable");
+  const tick = many(Array.from({length: 10}, (_, n) => nth(n)));
+  await runWebinarRegistrations({...tick.input, limits: {perTick: 3, perSenderDomainPerDay: 100, perProviderPerDay: 100}});
+  assert.equal(tick.calls.length, 3, "per-tick bound");
+  const domain = many(Array.from({length: 5}, (_, n) => nth(n, {senderEmail: "host@same.example", senderDomain: "same.example"})));
+  await runWebinarRegistrations({...domain.input, limits: wide});
+  assert.equal(domain.calls.length, 2, "per sender domain per day");
+  await runWebinarRegistrations({...domain.input, limits: wide});
+  assert.equal(domain.calls.length, 2, "same day, read back from the persisted state: still bounded");
+  const later = domain.input.candidates.map(c => ({...c, startTime: "2026-10-15T11:00:00.000Z", endTime: "2026-10-15T12:00:00.000Z"}));
+  const g = many(later); g.state.operations = domain.state.operations; g.input.state = g.state;
+  await runWebinarRegistrations({...g.input, now: () => "2026-10-15T10:00:01.000Z", limits: wide});
+  assert.equal(g.calls.length, 2, "a new day allows two more for that domain");
+});
+
+test("a reminder or forward with the same registration page never registers again (any phase)", async () => {
+  const reminder = {...invite, id: "reminder", messageId: "reminder-message", threadId: "reminder-thread",
+    registrationUrl: `${ZOOM}?utm_source=reminder`, receivedAt: "2026-10-14T09:30:00.000Z"} as AutoRecordCandidateInput;
+  const both = many([invite, reminder]); await runWebinarRegistrations(both.input);
+  assert.equal(both.calls.length, 1, "two mails, one registration page => one register call");
+  const rows = Object.values(both.state.operations);
+  assert.equal(rows.filter(r => r.registration).length, 1);
+  assert.equal(rows.find(r => !r.registration)?.registrationReason, "registration-in-progress");
+  for (const phase of ["submitting", "awaiting-confirmation", "uncertain", "action_required", "confirmed"]) {
+    const f = fixture(); await runWebinarRegistrations(f.input);
+    row(f).registration.phase = phase;
+    const later = many([reminder]); later.state.operations = f.state.operations; later.input.state = later.state;
+    later.input.register = f.input.register;
+    await runWebinarRegistrations(later.input); assert.equal(f.calls.length, 1, phase);
+  }
+});
+
+test("a later provider reminder never unbinds the confirmation nor becomes a second capture", async () => {
+  const f = fixture(); await runWebinarRegistrations(f.input);
+  const value = (checkedAt: string, sync = checkedAt !== LATER) => ({version: 1 as const, tenantId: "fixture", scope: "available-connected-source-state" as const,
+    complete: true as const, mode: sync ? "sync" as const : "baseline" as const, checkedAt, syncToken: "fixture-sync",
+    ...(sync ? {requestedSyncToken: "fixture-sync"} : {}), sourceEvents: [], meetings: []});
+  const state = {...f.state, tenantId: "fixture", version: 1 as const};
+  const run = (candidates: AutoRecordCandidateInput[], at: string) => reconcileWebinarRegistrationState({state, tenantId: "fixture", candidates,
+    now: () => at, checkedAt: at, createUUID: randomUUID, validate: validateWebinarRegistration, confirm: confirmWebinarRegistration,
+    value: value(at), prepare: prepareWebinarSourceState, persistSync: () => undefined});
+  await run([invite, confirmation], LATER);
+  const reminder = {...confirmation, id: "zoom-reminder", messageId: "zoom-reminder-message", threadId: "zoom-reminder-thread",
+    meetingUrl: "https://us02web.zoom.us/w/81234567890?tk=reminder-token", receivedAt: "2026-10-14T10:40:00.000Z"} as AutoRecordCandidateInput;
+  const prepared = await run([invite, confirmation, reminder], "2026-10-14T10:45:00.000Z");
+  const attempt = Object.values(prepared.state.operations).find(r => r.registration)!.registration;
+  assert.equal(attempt.phase, "confirmed"); assert.equal(attempt.confirmationMessageId, "zoom-message");
+  const resolved = prepared.candidates.filter(c => c.id === invite.id);
+  assert.equal(resolved.length, 1); assert.equal(resolved[0]!.meetingUrl, confirmation.meetingUrl, "still bound to the stored confirmation");
+  assert.equal(prepared.candidates.some(c => c.id === reminder.id), false, "the reminder is absorbed, not a second capture");
+});
+
+test("Zoho registration is held before any browser with a clear reason", async () => {
+  const f = fixture({...invite, registrationUrl: "https://meeting.zoho.in/meeting/register?sessionId=1234567890"});
+  await runWebinarRegistrations(f.input);
+  assert.equal(f.calls.length, 0); assert.equal(row(f).registrationReason, "provider-not-supported");
+  assert.match(describeRegistrationReason("provider-not-supported")!, /zoho/i);
+});
+
+test("a success page without an id is reported as registered, awaiting the confirmation mail", async () => {
+  const f = fixture(invite, {status: "submitted", reason: "awaiting_confirmation"}); await runWebinarRegistrations(f.input);
+  assert.equal(row(f).registrationReason, "registered-awaiting-confirmation-mail");
+  await runWebinarRegistrations({...f.input, acquisition: undefined, now: () => "2026-10-14T11:00:00.000Z", expireUnconfirmed: true});
+  assert.equal(row(f).registration.phase, "action_required");
+  assert.equal(row(f).registrationReason, "registered-awaiting-confirmation-mail", "never the misleading registration-unconfirmed");
+  assert.match(describeRegistrationReason("registered-awaiting-confirmation-mail")!, /registered/);
+});
+
+test("captcha challenge and the new guard stops map to precise public reasons", () => {
+  for (const [code, reason] of [["captcha_challenge", "captcha-challenge"], ["unknown_frame", "unknown-frame"],
+    ["page_not_settled", "form-changed"], ["path_refused", "redirect-refused"]] as const) {
+    assert.equal(registrationResultReason({status: "action_required", reason: code}), reason);
+    assert.ok((REGISTRATION_REASONS as readonly string[]).includes(reason));
+  }
+  assert.equal(registrationResultReason({status: "action_required", reason: "captcha_challenge"}), "captcha-challenge");
+  assert.match(describeRegistrationReason("captcha-challenge")!, /human check.*register by hand/);
+});
+
+test("a provider confirmation without a start time, or more than 3 h away, never binds", async () => {
+  const f = fixture(); await runWebinarRegistrations(f.input); const attempt = row(f).registration;
+  const noStart = {...confirmation} as AutoRecordCandidateInput; delete (noStart as any).startTime;
+  assert.equal(confirmWebinarRegistration(attempt, "fixture", [invite, noStart], LATER), undefined);
+  assert.equal(confirmWebinarRegistration(attempt, "fixture", [invite, {...confirmation, startTime: "2026-10-14T14:00:01.000Z"}], LATER), undefined);
+});
+
+test("the pre-submit configuration hash does not depend on the bot identity", async () => {
+  const stop = {status: "action_required", reason: "phone", submissionDisposition: "not-attempted"};
+  const a = fixture(invite, stop); await runWebinarRegistrations(a.input);
+  const b = fixture(invite, stop);
+  b.input.config = createAttendanceRegistrationConfig({identity: JSON.stringify({firstName: "Other", lastName: "Name", email: "other@example.org"}), runtime});
+  await runWebinarRegistrations(b.input);
+  assert.equal(row(a).registration.preSubmitEvidence.configurationHash, row(b).registration.preSubmitEvidence.configurationHash);
+});

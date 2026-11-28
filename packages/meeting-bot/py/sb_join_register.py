@@ -161,10 +161,12 @@ def register_form(sb, instructions, script_isolated=False, policy_check=None, cd
         return {"status": "uncertain", "reason": "browser_failure"}
 
 
-# D-266 R1: fill-and-click for script-driven provider pages (Zoom, Zoho). The page keeps its own scripts (they submit the
-# form), so the guard is what this script refuses to touch: it fills only first/last/full name, email, confirm email and
-# organisation, and stops BEFORE any click on a captcha, payment/card text, sign-in wall, required phone, consent checkbox,
-# closed registration or any other visible required field. The first stop wins; nothing is submitted after a stop.
+# D-266 R1 / D-268: fill-and-click for script-driven provider pages (Zoom, Zoho). The page keeps its own scripts (they submit
+# the form), so the guard is what this script refuses to touch: it fills only first/last/full name, email, confirm email and
+# organisation on the provider's registration path, and stops BEFORE any click on payment/price wording, a sign-in wall, a
+# required phone, a consent checkbox, closed registration, any other visible required field, a foreign frame in or over the
+# form, or a VISIBLE captcha challenge. R1b: an invisible score-based captcha (reCAPTCHA badge, no challenge shown) is left to
+# decide by itself; a challenge is never solved and no solving service is ever used. The first stop wins.
 FILL_CLICK_JS = r"""
 const i = arguments[0], action = arguments[1];
 const stop = reason => ({status:'action_required', reason, submissionDisposition:'not-attempted'});
@@ -173,6 +175,9 @@ const shown = el => { for (let n = el; n && n.nodeType === 1; n = n.parentElemen
   if (n.hidden || n.getAttribute('aria-hidden') === 'true') return false;
   const s = getComputedStyle(n); if (s.display === 'none' || s.visibility === 'hidden') return false; }
   return el.getClientRects().length > 0; };
+const box = el => { const r = el.getBoundingClientRect(); return {l: r.left, t: r.top, r: r.left + r.width, b: r.top + r.height}; };
+const meets = (a, b) => a.r > a.l && a.b > a.t && b.r > b.l && b.b > b.t && a.l < b.r && b.l < a.r && a.t < b.b && b.t < a.b;
+const seen = el => shown(el) && getComputedStyle(el).opacity !== '0' && meets(box(el), {l: 0, t: 0, r: innerWidth, b: innerHeight});
 const labelOf = el => low([...(el.labels || [])].map(l => l.textContent).join(' ') + ' ' + (el.getAttribute('aria-label') || '') + ' ' +
   (el.getAttribute('placeholder') || '') + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('autocomplete') || ''));
 const required = el => el.required || el.getAttribute('aria-required') === 'true' || [...(el.labels || [])].some(l => /\*\s*$/.test(l.textContent.trim()));
@@ -190,15 +195,24 @@ const kind = el => {
 };
 const text = () => low(document.body ? document.body.innerText || document.body.textContent : '');
 const hostOk = () => i.allowedHosts.includes(location.hostname) && (location.protocol === 'https:' || (i.localFixture === true && location.protocol === 'http:'));
-const captcha = () => document.querySelectorAll('iframe[src*="recaptcha"],iframe[src*="hcaptcha"],iframe[src*="turnstile"],iframe[src*="challenges.cloudflare.com"],iframe[src*="captcha"],[data-sitekey],.g-recaptcha,.h-captcha,.cf-turnstile').length > 0;
-const SUBMIT = /^(?:register(?: now)?|submit|sign up|reserve (?:my |your )?(?:spot|seat)|complete registration|confirm registration|register for (?:this|the) (?:webinar|meeting|event))$/;
+const PATHS = {zoom: /^\/(?:webinar|meeting)\/register\/[A-Za-z0-9_-]{1,128}\/?$/, zoho: /\/register(?:\/|$)/};
+const pathOk = () => Boolean(PATHS[i.form.provider]) && PATHS[i.form.provider].test(location.pathname);
+const CAPTCHA = /recaptcha|hcaptcha|turnstile|challenges\.cloudflare\.com|arkoselabs|funcaptcha|captcha/;
+const badge = el => el.closest('.grecaptcha-badge') !== null || (el.tagName === 'IFRAME' && /recaptcha/.test(el.src) && /[?&]size=invisible(?:&|$)/.test(el.src));
+const challenge = () => [...document.querySelectorAll('iframe')].some(el => CAPTCHA.test(low(el.src)) && !badge(el) && seen(el)) ||
+  [...document.querySelectorAll('.g-recaptcha,.h-captcha,.cf-turnstile,[data-sitekey]')].some(el => !badge(el) && el.getAttribute('data-size') !== 'invisible' && seen(el)) ||
+  /captcha (?:check |verification |validation )?(?:failed|error|invalid|expired)|(?:failed|invalid|incorrect) captcha|please (?:complete|solve|verify) the (?:captcha|security check|challenge)|verify (?:that )?you(?:'re| are) (?:a )?human|are you a robot|unusual traffic/.test(text());
+const PAY = /(?:credit|debit) card|card number|payment (?:details|information|required)|pay now|proceed to pay|checkout|ticket price|registration fee|paid event|\bprice\b|\bfee\b|amount due|buy tickets?|purchase|(?:[$€£₹]|\b(?:rs|inr|usd|eur|gbp)\b\.?)\s?\d|\d\s?(?:[€£₹]|\b(?:inr|usd|eur|gbp)\b)/;
+const STRONG = /^(?:register(?: now)?|reserve (?:my |your )?(?:spot|seat)|complete registration|confirm registration|register for (?:this|the) (?:webinar|meeting|event))$/;
+const WEAK = /^(?:submit|sign up)$/;
 const gather = () => {
   if (!hostOk()) return stop('redirect_host');
+  if (!pathOk()) return stop('path_refused');
   const page = text();
   if (/registration (?:is |has )?(?:closed|ended)|no longer accepting registrations?|registration is full|this (?:webinar|meeting|event) has (?:ended|expired)/.test(page)) return stop('closed');
   if ([...document.querySelectorAll('input[type=password]')].some(shown) || /(?:sign|log) ?in to (?:register|continue|join)|please (?:sign|log) ?in/.test(page)) return stop('login');
-  if (captcha()) return stop('captcha');
-  if (document.querySelector('input[autocomplete^="cc-"]') || /(?:credit|debit) card|card number|payment (?:details|information|required)|pay now|proceed to pay|checkout|ticket price|registration fee/.test(page)) return stop('payment');
+  if (challenge()) return stop('captcha_challenge');
+  if (document.querySelector('input[autocomplete^="cc-"]') || PAY.test(page)) return stop('payment');
   const map = {};
   for (const el of document.querySelectorAll('input, select, textarea')) {
     const t = low(el.type);
@@ -215,12 +229,28 @@ const gather = () => {
     map[k] = el;
   }
   if (!map.email || !(map.fullName || (map.firstName && map.lastName)) || (map.fullName && (map.firstName || map.lastName))) return stop('form_mismatch');
-  const buttons = [...document.querySelectorAll('button, input[type=submit], [role=button]')].filter(b => shown(b) && !b.disabled &&
-    SUBMIT.test(low(b.tagName === 'INPUT' ? b.value : b.textContent).replace(/[.!>→]+$/, '').trim()));
+  const form = map.email.closest('form'), sameForm = Boolean(form) && Object.values(map).every(el => form.contains(el));
+  const buttons = [...document.querySelectorAll('button, input[type=submit], [role=button]')].filter(b => {
+    if (!shown(b) || b.disabled) return false;
+    const label = low(b.tagName === 'INPUT' ? b.value : b.textContent).replace(/[.!>→]+$/, '').trim();
+    return STRONG.test(label) || (WEAK.test(label) && sameForm && form.contains(b)); });
   if (buttons.length !== 1) return stop('submit_mismatch');
+  const parts = [...Object.values(map), buttons[0]].map(box);
+  const zone = form ? box(form) : {l: Math.min(...parts.map(p => p.l)), t: Math.min(...parts.map(p => p.t)), r: Math.max(...parts.map(p => p.r)), b: Math.max(...parts.map(p => p.b))};
+  for (const f of document.querySelectorAll('iframe')) {
+    if (badge(f)) continue;
+    let host = '?'; try { host = new URL(f.src || 'about:blank', location.href).hostname; } catch (e) { /* unparsable: foreign */ }
+    if ((form && form.contains(f)) || (host !== location.hostname && shown(f) && meets(box(f), zone))) return stop('unknown_frame');
+  }
   return {map, button: buttons[0]};
 };
 const value = k => k === 'fullName' ? i.operator.firstName + ' ' + i.operator.lastName : k === 'confirmEmail' ? i.operator.email : i.operator[k];
+if (action === 'settle') {
+  if (!hostOk()) return stop('redirect_host');
+  if (!pathOk()) return stop('path_refused');
+  return {status:'settling', signature: [...document.querySelectorAll('input, select, textarea, button, iframe, [role=button]')].filter(shown)
+    .map(el => [el.tagName, el.type || '', el.name || '', el.id || '', required(el) ? 1 : 0, el.disabled ? 1 : 0, el.tagName === 'IFRAME' ? el.src : ''].join(':')).join('|')};
+}
 if (action === 'inspect') { const g = gather(); return g.map ? {status:'ready', fields:Object.keys(g.map).sort()} : g; }
 if (action === 'fill') {
   const g = gather(); if (!g.map) return g;
@@ -231,11 +261,16 @@ if (action === 'fill') {
   const again = gather(); if (!again.map) return again;
   if (Object.keys(again.map).sort().join() !== Object.keys(g.map).sort().join() || again.button !== g.button ||
     Object.entries(again.map).some(([k, el]) => el !== g.map[k] || el.value !== value(k))) return stop('changed_after_validation');
-  again.button.click();
+  return {status:'filled'};
+}
+if (action === 'click') {
+  const g = gather(); if (!g.map) return g;
+  if (Object.entries(g.map).some(([k, el]) => el.value !== value(k))) return stop('changed_after_validation');
+  g.button.click();
   return {status:'clicked'};
 }
 if (!hostOk()) return {state:'redirect_host'};
-if (captcha()) return {state:'captcha'};
+if (challenge()) return {state:'captcha_challenge'};
 const page = text();
 if (/thank you for registering|you(?:'|’)re registered|you are registered|you have (?:been |successfully )?registered|registration (?:is )?(?:confirmed|successful|complete)|successfully registered|pending (?:host )?approval|awaiting (?:host )?approval/.test(page)) {
   const ids = new Set();
@@ -245,6 +280,7 @@ if (/thank you for registering|you(?:'|’)re registered|you are registered|you 
 }
 return {state:'waiting'};
 """
+REGISTRATION_PATHS = {"zoom": r"/(?:webinar|meeting)/register/[A-Za-z0-9_-]{1,128}/?", "zoho": r".*/register(?:/.*)?"}
 
 
 def check_fill_instructions(instructions):
@@ -257,6 +293,7 @@ def check_fill_instructions(instructions):
         local = instructions.get("localFixture") is True and parsed.hostname in ("127.0.0.1", "localhost")
         ok_url = (parsed.scheme == "https" or (local and parsed.scheme == "http")) and not (parsed.username or parsed.password or parsed.fragment)
         ok_form = form == {"mode": "fill-and-click", "provider": form.get("provider")} and form.get("provider") in ("zoom", "zoho")
+        ok_url = ok_url and ok_form and re.fullmatch(REGISTRATION_PATHS[form["provider"]], parsed.path) is not None
         ok_operator = (isinstance(operator, dict) and {"firstName", "lastName", "email"} <= set(operator) <= {"firstName", "lastName", "email", "organization"}
                        and all(isinstance(v, str) and v.strip() and len(v) <= 256 and all(ord(c) >= 32 and ord(c) != 127 for c in v) for v in operator.values())
                        and re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", operator["email"]))
@@ -266,28 +303,54 @@ def check_fill_instructions(instructions):
     return None if ok_url and ok_form and ok_operator and ok_hosts else "request_policy_refused"
 
 
-def fill_and_click(sb, instructions, sleep=None, polls=30):
-    """One attempt. A positive result means 'awaiting the confirmation mail', never registration proof."""
+def fill_and_click(sb, instructions, sleep=None, polls=30, clock=None, quiet=2.0, settle_limit=15.0):
+    """One attempt. A positive result means 'awaiting the confirmation mail', never registration proof. The page must hold
+    still (same field set for `quiet` s) before inspect and again after fill; the click is re-checked right before it."""
     import time
     from urllib.parse import parse_qs, urlsplit
-    sleep = sleep or time.sleep
+    sleep, clock = sleep or time.sleep, clock or time.monotonic
+    halt = lambda reason: {"status": "action_required", "reason": str(reason), "submissionDisposition": "not-attempted"}  # noqa: E731
+    failure = {"status": "uncertain", "reason": "browser_failure"}
     refused = check_fill_instructions(instructions)
     if refused:
-        return {"status": "action_required", "reason": refused, "submissionDisposition": "not-attempted"}
+        return halt(refused)
     driver = getattr(sb, "driver", sb)
+    run = lambda action: driver.execute_script(FILL_CLICK_JS, instructions, action)  # noqa: E731
+
+    def settled():
+        start = since = clock()
+        last = None
+        while True:
+            state = run("settle")
+            if not isinstance(state, dict):
+                return failure
+            if state.get("status") == "action_required":
+                return halt(state.get("reason"))
+            now = clock()
+            if state.get("signature") != last:
+                last, since = state.get("signature"), now
+            elif now - since >= quiet:
+                return None
+            if now - start >= settle_limit:
+                return halt("page_not_settled")
+            sleep(0.5)
     try:
-        for action in ("inspect", "fill"):
-            result = driver.execute_script(FILL_CLICK_JS, instructions, action)
+        for step in ("settle", "inspect", "fill", "settle", "click"):
+            result = settled() if step == "settle" else run(step)
+            if step == "settle":
+                if result is not None:
+                    return result
+                continue
             if not isinstance(result, dict):
-                return {"status": "uncertain", "reason": "browser_failure"}
+                return failure
             if result.get("status") == "action_required":
-                return {"status": "action_required", "reason": str(result.get("reason")), "submissionDisposition": "not-attempted"}
+                return halt(result.get("reason"))
         if result.get("status") != "clicked":
-            return {"status": "uncertain", "reason": "browser_failure"}
+            return failure
         for _ in range(polls):
             sleep(1)
             try:
-                state = driver.execute_script(FILL_CLICK_JS, instructions, "result")
+                state = run("result")
             except Exception:  # navigation in progress: read again
                 continue
             name = state.get("state") if isinstance(state, dict) else None
@@ -299,11 +362,13 @@ def fill_and_click(sb, instructions, sleep=None, polls=30):
                 if isinstance(webinar_id, str) and webinar_id.isdigit() and 6 <= len(webinar_id) <= 20:
                     out["webinarId"] = webinar_id
                 return out
-            if name in ("redirect_host", "captcha"):
+            if name == "captcha_challenge":  # R1b: clicked once already, so never "not-attempted"; nothing more is clicked
+                return {"status": "action_required", "reason": "captcha_challenge"}
+            if name == "redirect_host":
                 return {"status": "uncertain", "reason": name}
         return {"status": "uncertain", "reason": "submission_not_confirmed"}
     except Exception:
-        return {"status": "uncertain", "reason": "browser_failure"}
+        return failure
 
 
 def main(argv=None):

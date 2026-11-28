@@ -18,6 +18,7 @@ import { parseStrictEmail, normalizeDomain } from "./join-rules/join-rules.js";
 import type { WebinarReconciliationResult, WebinarReconciliationState, CalendarEvent } from "@lkb/core";
 import type { TrustedSenderConfig, AutoRecordCandidateInput, AutoRecordItem, SkippedItem } from "@lkb/core";
 import { runWebinarRegistrations, mergeRegistrationOperationDraft } from "./registration-workflow.js";
+import { providerMailDomain, providerMeetingId, providerStartMatches } from "./registration-settings.js";
 export { runWebinarRegistrations } from "./registration-workflow.js";
 
 export type { TrustedSenderConfig } from "@lkb/core";
@@ -211,9 +212,15 @@ export function projectWebinarRegistrations(input: {
     if (!rawProof) continue;
     const proof = input.validate(rawProof, tenantId, checkedAt);
 
-    const bound = reconciled.candidates.filter(row => (row.threadId === proof.threadId || (proof.provider !== undefined && row.messageId === proof.confirmationMessageId)) && row.messageId !== proof.sourceMessageId &&
+    // D-268: every authenticated provider mail for the recorded webinar (the confirmation and any later reminder) belongs
+    // to this registration, so a reminder is never a second capture of the same webinar.
+    const providerMail = (row: AutoRecordCandidateInput) => proof.provider !== undefined && proof.webinarId !== undefined &&
+      (proof.phase === "awaiting-confirmation" || proof.phase === "confirmed") &&
+      row.senderAuthenticated === true && providerMailDomain(proof.provider, row.senderEmail) && providerMeetingId(proof.provider, row.meetingUrl) === proof.webinarId;
+    const bound = reconciled.candidates.filter(row => (row.threadId === proof.threadId || (proof.provider !== undefined && row.messageId === proof.confirmationMessageId) ||
+      (providerMail(row) && row.messageId !== undefined && row.messageId !== proof.sourceMessageId)) && row.messageId !== proof.sourceMessageId &&
       typeof row.messageId === "string" && /^[A-Za-z0-9_-]{1,256}$/.test(row.messageId) && isDirectWebinarJoin(row.meetingUrl, row.startTime ?? "") &&
-      (row.messageId === proof.confirmationMessageId || row.senderEmail === proof.organizerEmail ||
+      (row.messageId === proof.confirmationMessageId || row.senderEmail === proof.organizerEmail || providerMail(row) ||
         (row.startTime === proof.startTime && row.endTime === proof.endTime)) && row.status !== "rejected" && !row.cancelled);
     reconciled.candidates = reconciled.candidates.filter(row => !bound.includes(row));
     for (const item of reconciled.inventory) if (bound.some(row => row.id === item.snapshot.id)) {
@@ -233,7 +240,12 @@ export function projectWebinarRegistrations(input: {
     const originals = candidates.filter(row => row.id === proof.sourceId && row.messageId === proof.sourceMessageId &&
       row.threadId === proof.threadId && row.senderEmail === proof.organizerEmail && row.registrationUrl === proof.registrationUrl &&
       row.startTime === proof.startTime && row.endTime === proof.endTime && row.status !== "rejected" && !row.cancelled);
-    const confirmation = input.confirm({...proof, phase: "awaiting-confirmation", confirmationMessageId: undefined,
+    // D-268: a provider binding is re-validated by its stored confirmation message, webinar id and provider; a later
+    // reminder from the same provider cannot make it ambiguous and unbind it.
+    const stored = proof.provider !== undefined ? candidates.filter(row => row.messageId === proof.confirmationMessageId && providerMail(row) &&
+      row.meetingUrl === proof.meetingUrl && row.registrationOnly !== true && row.status !== "rejected" && !row.cancelled &&
+      isDirectWebinarJoin(row.meetingUrl, proof.startTime) && providerStartMatches(row.startTime, proof.startTime)) : [];
+    const confirmation = proof.provider !== undefined ? (stored.length === 1 ? proof : undefined) : input.confirm({...proof, phase: "awaiting-confirmation", confirmationMessageId: undefined,
       confirmedAt: undefined, meetingUrl: undefined}, tenantId, candidates, checkedAt);
     if (originals.length !== 1 || !confirmation || confirmation.confirmationMessageId !== proof.confirmationMessageId || confirmation.meetingUrl !== proof.meetingUrl) continue;
     const projected = reconciled.candidates.find(row => row.id === proof.sourceId);
