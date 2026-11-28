@@ -22,14 +22,17 @@ export async function getSendNowStatus(apiKey: string | null, jobId: string): Pr
 }
 
 export type ManualJobState = "queued" | "launching" | "running" | "cancel-requested" | "cancel-acknowledged" | "cancelled" | "completed" | "failed" | "unknown";
-export interface ManualJob { jobId: string; platform: string; state: ManualJobState; requestedAt: string; updatedAt: string; joined: Joined; joinedAt?: string }
+export interface ManualJob { jobId: string; platform: string; state: ManualJobState; requestedAt: string; updatedAt: string; joined: Joined; joinedAt?: string; waitingAt?: string; endedAt?: string }
 const MANUAL_STATES = ["queued", "launching", "running", "cancel-requested", "cancel-acknowledged", "cancelled", "completed", "failed", "unknown"];
 function manualJob(value: unknown): ManualJob {
   const v = value as ManualJob;
   if (!v || !SEND_NOW_JOB_ID.test(v.jobId) || !/^[a-z-]{1,32}$/.test(v.platform) || !MANUAL_STATES.includes(v.state) || !JOINED.includes(v.joined) ||
     typeof v.requestedAt !== "string" || typeof v.updatedAt !== "string" || !Number.isFinite(Date.parse(v.requestedAt)) || !Number.isFinite(Date.parse(v.updatedAt))) throw new Error("invalid manual job response");
   const joinedAt = (v.joined === "yes" || v.joined === "assumed") && typeof v.joinedAt === "string" && Number.isFinite(Date.parse(v.joinedAt)) ? { joinedAt: v.joinedAt } : {};
-  return { jobId: v.jobId, platform: v.platform, state: v.state, requestedAt: v.requestedAt, updatedAt: v.updatedAt, joined: v.joined, ...joinedAt };
+  const stamp = (x: unknown) => typeof x === "string" && Number.isFinite(Date.parse(x)) ? x : undefined;
+  const waitingAt = stamp(v.waitingAt), endedAt = stamp(v.endedAt);
+  return { jobId: v.jobId, platform: v.platform, state: v.state, requestedAt: v.requestedAt, updatedAt: v.updatedAt, joined: v.joined, ...joinedAt,
+    ...(waitingAt ? { waitingAt } : {}), ...(endedAt ? { endedAt } : {}) };
 }
 export async function listManualJobs(apiKey: string | null): Promise<ManualJob[]> {
   const v = await apiFetch<{ jobs: unknown[] }>("/calendar/send-now/jobs", apiKey);

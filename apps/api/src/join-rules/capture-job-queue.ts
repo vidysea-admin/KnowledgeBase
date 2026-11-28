@@ -31,6 +31,8 @@ export interface CaptureJobDoc {
   recorderReady?: boolean; ownerId?: string; claimedAt?: string; failure?: string;
   /** Worker admission evidence (2026-11-28): "pending" until the recorder printed its admitted line. Absent on rows from older workers. */
   joined?: "pending" | "yes" | "assumed"; joinedAt?: string;
+  /** D-265 W2 timeline: first "recording until" line (the bot is at the meeting door), and the terminal transition. */
+  waitingAt?: string; endedAt?: string;
   /** `${tenantId}\u0000${meetingKey}` while live; absent once terminal. Unique (sparse). */
   activeKey?: string;
 }
@@ -38,7 +40,7 @@ export interface CaptureJobDoc {
  * (it includes reaped and cancelled jobs, so it means "never confirmed inside", not proof of refusal); unknown = not reported. */
 export type CaptureJoined = "yes" | "assumed" | "no" | "unknown";
 export const CAPTURE_JOINED: readonly CaptureJoined[] = ["yes", "assumed", "no", "unknown"];
-export interface CaptureJobSummary { jobId: string; platform: string; state: CaptureState; requestedAt: string; updatedAt: string; joined: CaptureJoined; joinedAt?: string }
+export interface CaptureJobSummary { jobId: string; platform: string; state: CaptureState; requestedAt: string; updatedAt: string; joined: CaptureJoined; joinedAt?: string; waitingAt?: string; endedAt?: string }
 export function joinedOf(doc: Pick<CaptureJobDoc, "joined" | "state">): CaptureJoined {
   if (doc.joined === "yes" || doc.joined === "assumed") return doc.joined;
   return doc.joined === "pending" && terminalCaptureState(doc.state) ? "no" : "unknown";
@@ -48,7 +50,7 @@ export interface CaptureJobPlan { meetingUrl: string; meetingKey: string; platfo
 export class CaptureJobDuplicate extends Error { readonly code = "manual_duplicate"; constructor() { super("manual meeting already owned"); } }
 const isDuplicateKey = (error: unknown) => (error as { code?: number })?.code === 11000;
 /** Set on every terminal transition: an ended job keeps no meeting URL (it can carry a passcode). */
-const ENDED = { meetingUrl: "" } as const;
+const ended = (at: string) => ({ meetingUrl: "", endedAt: at });
 const activeKey = (tenantId: string, meetingKey: string) => `${tenantId}\u0000${meetingKey}`;
 
 export class CaptureJobQueue {
@@ -73,7 +75,7 @@ export class CaptureJobQueue {
         { state: { $ne: "queued" }, updatedAt: { $lt: this.staleBefore(STALE_OWNER_MS) } },
         { state: "queued", until: { $lte: at } },
       ] },
-      { $set: { state: "failed", updatedAt: at, failure: "owner-lost-or-expired", ...ENDED }, $unset: { activeKey: "" } },
+      { $set: { state: "failed", updatedAt: at, failure: "owner-lost-or-expired", ...ended(at) }, $unset: { activeKey: "" } },
     );
     return result.modifiedCount;
   }
@@ -102,7 +104,8 @@ export class CaptureJobQueue {
     else if (!terminalCaptureState(state) && state !== "cancel-acknowledged" && doc.cancelRequested) state = "cancel-requested";
     const joined = joinedOf(doc);
     return { jobId: doc._id, platform: doc.platform, state, requestedAt: doc.requestedAt, updatedAt: doc.updatedAt, joined,
-      ...((joined === "yes" || joined === "assumed") && doc.joinedAt ? { joinedAt: doc.joinedAt } : {}) };
+      ...((joined === "yes" || joined === "assumed") && doc.joinedAt ? { joinedAt: doc.joinedAt } : {}),
+      ...(doc.waitingAt ? { waitingAt: doc.waitingAt } : {}), ...(terminalCaptureState(doc.state) && doc.endedAt ? { endedAt: doc.endedAt } : {}) };
   }
   async detail(tenantId: string, jobId: string): Promise<CaptureJobSummary | null> {
     if (!CAPTURE_JOB_ID.test(jobId)) return null;
@@ -121,7 +124,7 @@ export class CaptureJobQueue {
     if (!CAPTURE_JOB_ID.test(jobId)) return null;
     const at = this.iso();
     await this.jobs.updateOne({ _id: jobId, tenantId, state: "queued", activeKey: { $exists: true } },
-      { $set: { state: "cancelled", cancelRequested: true, updatedAt: at, ...ENDED }, $unset: { activeKey: "" } });
+      { $set: { state: "cancelled", cancelRequested: true, updatedAt: at, ...ended(at) }, $unset: { activeKey: "" } });
     await this.jobs.updateOne({ _id: jobId, tenantId, activeKey: { $exists: true } }, { $set: { cancelRequested: true } });
     return this.detail(tenantId, jobId);
   }
@@ -138,12 +141,13 @@ export class CaptureJobQueue {
   }
 
   /** Worker side: write progress for a job this owner holds. False when ownership was lost (reaped). */
-  async writeProgress(job: Pick<CaptureJobDoc, "_id" | "nonce">, ownerId: string, state: CaptureState, recorderReady?: boolean, joined?: CaptureJobDoc["joined"]): Promise<boolean> {
+  async writeProgress(job: Pick<CaptureJobDoc, "_id" | "nonce">, ownerId: string, state: CaptureState, recorderReady?: boolean, joined?: CaptureJobDoc["joined"], waiting?: boolean): Promise<boolean> {
     const at = this.iso();
     const set: Partial<CaptureJobDoc> = { state, updatedAt: at, ...(recorderReady === undefined ? {} : { recorderReady }), ...(joined === undefined ? {} : { joined }) };
     // joinedAt is the FIRST admitted write ($min over ISO strings); repeated heartbeats never move it.
-    const first = joined === "yes" || joined === "assumed" ? { $min: { joinedAt: at } } : {};
-    const update = terminalCaptureState(state) ? { $set: { ...set, ...ENDED }, $unset: { activeKey: "" as const }, ...first } : { $set: set, ...first };
+    // waitingAt (D-265 W2) is the first write that says the bot reached the meeting door, same $min rule.
+    const first = joined === "yes" || joined === "assumed" || waiting ? { $min: { ...(joined === "yes" || joined === "assumed" ? { joinedAt: at } : {}), ...(waiting ? { waitingAt: at } : {}) } } : {};
+    const update = terminalCaptureState(state) ? { $set: { ...set, ...ended(at) }, $unset: { activeKey: "" as const }, ...first } : { $set: set, ...first };
     const result = await this.jobs.updateOne({ _id: job._id, nonce: job.nonce, ownerId, activeKey: { $exists: true } }, update);
     return result.matchedCount === 1;
   }

@@ -12,6 +12,23 @@ export function joinedText(job: Pick<ManualJob, "joined" | "joinedAt">): string 
     default: return "meeting admission unknown";
   }
 }
+/** D-265 W2: when the job was sent, reached the meeting door, was let in and ended, in the viewer's local time, plus how long the bot stood at the door. */
+export function timelineText(job: Pick<ManualJob, "requestedAt" | "waitingAt" | "joinedAt" | "endedAt" | "joined">, now: number = Date.now()): string {
+  const at = (iso: string) => new Date(iso).toLocaleTimeString();
+  const parts = [`Sent ${at(job.requestedAt)}`];
+  if (job.waitingAt) {
+    parts.push(`at the door ${at(job.waitingAt)}`);
+    const admitted = (job.joined === "yes" || job.joined === "assumed") && job.joinedAt;
+    const end = admitted ? Date.parse(job.joinedAt!) : job.endedAt ? Date.parse(job.endedAt) : now;
+    const min = Math.max(0, Math.round((end - Date.parse(job.waitingAt)) / 60_000));
+    const how = min < 1 ? "less than 1 min" : `${min} min`;
+    parts.push(admitted || job.endedAt ? `(waited ${how} at the door)` : `(waiting ${how} at the door)`);
+  }
+  if (job.joinedAt && (job.joined === "yes" || job.joined === "assumed")) parts.push(`admitted ${at(job.joinedAt)}`);
+  else if (job.waitingAt && job.endedAt) parts.push("not admitted");
+  if (job.endedAt) parts.push(`ended ${at(job.endedAt)}`);
+  return parts.join(" · ").replace(" · (", " (");
+}
 const terminal = (job: ManualJob) => ["cancelled", "completed", "failed"].includes(job.state);
 /** Persistent server history survives navigation/reload. Cancel is intent until the owner acknowledges and exits. */
 export function ManualJobsSection({ apiKey, refresh }: { apiKey: string | null; refresh: number }): React.ReactElement {
@@ -59,6 +76,7 @@ export function ManualJobsSection({ apiKey, refresh }: { apiKey: string | null; 
     {!busy && !visibleMessage && visibleJobs.length === 0 && <p>No manual jobs were returned.</p>}
     {visibleJobs.map(job => <div key={job.jobId}>
       <p>{job.platform} — {job.state} — {joinedText(job)} — {job.jobId}</p>
+      <p>{timelineText(job)}</p>
       {!terminal(job) && <button type="button" disabled={busy || !apiKey || job.state === "cancel-requested" || job.state === "cancel-acknowledged"}
         onClick={() => void cancel(job.jobId)}>Cancel job</button>}
     </div>)}

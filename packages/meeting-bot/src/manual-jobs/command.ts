@@ -20,7 +20,10 @@ export function createHttpManualCommandDeps(env: NodeJS.ProcessEnv = process.env
     if (!x || !MANUAL_JOB_ID.test(x.jobId) || !MANUAL_STATES.includes(x.state) || !MANUAL_JOINED.includes(x.joined) || !/^[a-z-]{1,32}$/.test(x.platform) ||
       typeof x.requestedAt !== "string" || typeof x.updatedAt !== "string" || !Number.isFinite(Date.parse(x.requestedAt)) || !Number.isFinite(Date.parse(x.updatedAt))) throw new Error("manual job response invalid");
     const joinedAt = (x.joined === "yes" || x.joined === "assumed") && typeof x.joinedAt === "string" && Number.isFinite(Date.parse(x.joinedAt)) ? { joinedAt: x.joinedAt } : {};
-    return { jobId: x.jobId, platform: x.platform, state: x.state, requestedAt: x.requestedAt, updatedAt: x.updatedAt, joined: x.joined, ...joinedAt };
+    const stamp = (v: unknown) => typeof v === "string" && Number.isFinite(Date.parse(v)) ? v : undefined;
+    const waitingAt = stamp(x.waitingAt), endedAt = stamp(x.endedAt);
+    return { jobId: x.jobId, platform: x.platform, state: x.state, requestedAt: x.requestedAt, updatedAt: x.updatedAt, joined: x.joined, ...joinedAt,
+      ...(waitingAt ? { waitingAt } : {}), ...(endedAt ? { endedAt } : {}) };
   };
   async function request(route: string, body?: unknown): Promise<any> {
     let response: Response;

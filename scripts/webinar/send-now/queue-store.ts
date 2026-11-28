@@ -26,8 +26,11 @@ export class QueueJobMirror implements ManualWorkerStore {
   readonly now: () => Date;
   private cancelSeen = false;
   private lost = false;
-  private desired: { state: ManualState; ready?: boolean; joined?: JoinEvidence } | undefined;
-  private written: { state: ManualState; ready?: boolean; joined?: JoinEvidence; at: number } | undefined;
+  private desired: { state: ManualState; ready?: boolean; joined?: JoinEvidence; waiting?: boolean } | undefined;
+  private written: { state: ManualState; ready?: boolean; joined?: JoinEvidence; waiting?: boolean; at: number } | undefined;
+  /** Door timeline as this process saw it (D-265 W2): drives the "waiting at the door" mail without a database read. */
+  private doorSince: Date | undefined;
+  private admitted = false;
   private writing: Promise<void> = Promise.resolve();
   private failure: unknown;
   private stopPoll: (() => void) | undefined;
@@ -43,6 +46,8 @@ export class QueueJobMirror implements ManualWorkerStore {
     return { version: 1, tenantId: j.tenantId, jobId: j._id, nonce: j.nonce, meetingUrl: j.meetingUrl, meetingKey: j.meetingKey, platform: j.platform, until: j.until, requestedAt: j.requestedAt };
   }
   get ownershipLost(): boolean { return this.lost; }
+  /** When the bot reached the door (this process's clock) and whether admission evidence arrived. */
+  door(): { waitingSince?: Date; admitted: boolean } { return { ...(this.doorSince ? { waitingSince: this.doorSince } : {}), admitted: this.admitted }; }
 
   start(): void {
     if (this.stopPoll) return;
@@ -65,10 +70,12 @@ export class QueueJobMirror implements ManualWorkerStore {
     if (req.nonce !== this.job.nonce) throw new Error("manual cancel request unavailable");
     return this.cancelSeen || this.lost;
   }
-  writeProgress(req: ManualRequest, state: ManualState, recorderReady?: boolean, joined?: JoinEvidence): void {
+  writeProgress(req: ManualRequest, state: ManualState, recorderReady?: boolean, joined?: JoinEvidence, waiting?: boolean): void {
     if (req.nonce !== this.job.nonce) throw new Error("manual worker ownership refused");
     if (this.interrupted) return;   // frozen: the interrupt wrote the final state
-    this.desired = { state, ...(recorderReady === undefined ? {} : { ready: recorderReady }), ...(joined === undefined ? {} : { joined }) };
+    if (waiting && !this.doorSince) this.doorSince = this.now();
+    if (joined === "yes" || joined === "assumed") this.admitted = true;
+    this.desired = { state, ...(recorderReady === undefined ? {} : { ready: recorderReady }), ...(joined === undefined ? {} : { joined }), ...(waiting ? { waiting: true } : {}) };
     this.flush(false);
   }
 
@@ -76,12 +83,12 @@ export class QueueJobMirror implements ManualWorkerStore {
     const want = this.desired;
     if (!want || this.lost || (this.interrupted && !force)) return;
     const w = this.written, t = this.now().getTime();
-    const changed = !w || w.state !== want.state || w.ready !== want.ready || w.joined !== want.joined;
+    const changed = !w || w.state !== want.state || w.ready !== want.ready || w.joined !== want.joined || w.waiting !== want.waiting;
     if (!force && !changed && t - w!.at < HEARTBEAT_MS) return;
     this.written = { ...want, at: t };
     this.writing = this.writing.then(async () => {
       try {
-        if (await this.queue.writeProgress(this.job, this.ownerId, want.state as CaptureState, want.ready, want.joined)) this.confirmed = want.state;
+        if (await this.queue.writeProgress(this.job, this.ownerId, want.state as CaptureState, want.ready, want.joined, want.waiting)) this.confirmed = want.state;
         else this.lost = true;
       } catch (error) { this.failure = error; this.written = undefined; }
     });
@@ -94,7 +101,7 @@ export class QueueJobMirror implements ManualWorkerStore {
       this.stopPoll?.(); this.stopPoll = undefined;
       await this.writing;
       if (this.lost || this.isEnded()) return;
-      this.desired = { state: "failed", ...(this.desired?.joined ? { joined: this.desired.joined } : {}) };   // keep admission evidence a failed write had not landed yet
+      this.desired = { state: "failed", ...(this.desired?.joined ? { joined: this.desired.joined } : {}), ...(this.desired?.waiting ? { waiting: true } : {}) };   // keep admission evidence a failed write had not landed yet
       for (let attempt = 0; attempt < 2 && !this.lost && !this.isEnded(); attempt++) {
         this.failure = undefined; this.written = undefined;
         this.flush(true); await this.writing;

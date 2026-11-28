@@ -37,3 +37,9 @@ test("CLI passes the hosted joined status through (yes/assumed/no with joinedAt)
   const bad = createHttpManualCommandDeps({ LKB_API_URL: "https://api.example.com", LKB_API_KEY: "key" }, (async () => new Response(JSON.stringify({ jobs: [{ ...summary, joined: "maybe" }] }), { status: 200 })) as typeof fetch);
   await assert.rejects(Promise.resolve(bad.list()), /manual job response invalid/);
 });
+test("D-265 W2: CLI passes waitingAt and endedAt through and drops a malformed stamp", async () => {
+  const rows = [{ ...summary, waitingAt: "2026-10-14T10:00:30Z", endedAt: "2026-10-14T10:30:00Z" }, { ...summary, jobId: "send-now-20261014100000-bbbbbb", waitingAt: "nope", endedAt: 7 }];
+  const deps = createHttpManualCommandDeps({ LKB_API_URL: "https://api.example.com", LKB_API_KEY: "key" }, (async () => new Response(JSON.stringify({ jobs: rows }), { status: 200 })) as typeof fetch);
+  const listed = await deps.list() as { jobs: { waitingAt?: string; endedAt?: string }[] };
+  assert.deepEqual(listed.jobs.map(j => [j.waitingAt, j.endedAt]), [["2026-10-14T10:00:30Z", "2026-10-14T10:30:00Z"], [undefined, undefined]]);
+});

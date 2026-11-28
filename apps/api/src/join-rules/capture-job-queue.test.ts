@@ -198,3 +198,32 @@ test("joined status: hosted status route reports joined; summaries still carry n
   const listed = JSON.stringify(await deps.manualJobs!.list("a"));
   assert.ok(listed.includes('"joined":"assumed"')); assert.ok(!listed.includes("meet.google.com")); assert.ok(!listed.includes(claimed.nonce));
 }));
+
+test("D-265 W2 timeline: waitingAt is the FIRST door write, endedAt the terminal transition (also reap and queued cancel); neither carries a URL", { skip }, () => withDb(async (db, clock) => {
+  const q = await queueOf(db, clock);
+  const job = await q.create("a", plan, "2026-11-26T11:00:00.000Z");
+  assert.equal((await q.detail("a", job._id))!.waitingAt, undefined);
+  await q.claimNext("w1", ["a"]);
+  clock.t += 1000; await q.writeProgress(job, "w1", "launching", false, "pending");
+  assert.equal((await q.detail("a", job._id))!.waitingAt, undefined, "no door evidence yet");
+  clock.t += 1000; await q.writeProgress(job, "w1", "running", true, "pending", true);
+  const door = new Date(clock.t).toISOString();
+  clock.t += 5000; await q.writeProgress(job, "w1", "running", true, "pending", true);
+  const live = (await q.detail("a", job._id))!;
+  assert.equal(live.waitingAt, door, "heartbeats never move waitingAt"); assert.equal(live.endedAt, undefined);
+  clock.t += 5000; await q.writeProgress(job, "w1", "completed", true, "yes", true);
+  const endedAt = new Date(clock.t).toISOString();
+  const done = (await q.detail("a", job._id))!;
+  assert.equal(done.endedAt, endedAt); assert.equal(done.waitingAt, door); assert.equal(done.joinedAt, endedAt);
+  assert.ok(!JSON.stringify(done).includes("meet.google.com"));
+
+  const stale = await q.create("a", { ...plan, meetingUrl: "https://meet.google.com/zzz-zzzz-zzz", meetingKey: "meet:zzz-zzzz-zzz" }, "2026-11-26T12:00:00.000Z");
+  await q.claimNext("w1", ["a"]);
+  clock.t += STALE_OWNER_MS + 1000;
+  const reaped = (await q.detail("a", stale._id))!;
+  assert.equal(reaped.state, "failed"); assert.equal(reaped.endedAt, new Date(clock.t).toISOString());
+
+  const queued = await q.create("a", { ...plan, meetingUrl: "https://meet.google.com/yyy-yyyy-yyy", meetingKey: "meet:yyy-yyyy-yyy" }, "2026-11-26T14:00:00.000Z");
+  const cancelled = (await q.cancel("a", queued._id))!;
+  assert.equal(cancelled.state, "cancelled"); assert.equal(cancelled.endedAt, new Date(clock.t).toISOString());
+}));

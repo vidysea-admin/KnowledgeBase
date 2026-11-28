@@ -55,7 +55,9 @@ export async function runManualWorker(root: string, store: ManualWorkerStore, te
   let publicationError: unknown;
   // Join evidence (2026-11-28): "pending" until the recorder prints its admitted line; a job that ends still pending never joined.
   let joined: JoinEvidence = "pending";
-  const persist = () => store.writeProgress(req, state, ready, joined);
+  // D-265 W2: true once the recorder reached the meeting door; the store stamps waitingAt on the first write that carries it.
+  let waiting = false;
+  const persist = () => store.writeProgress(req, state, ready, joined, waiting ? true : undefined);
   persist();
   async function tick(): Promise<void> {
     if (checking) return;
@@ -96,7 +98,7 @@ export async function runManualWorker(root: string, store: ManualWorkerStore, te
         try { deps.onRecorderLine?.(line); } catch { /* a log sink never affects the capture */ }
         // This fixed recorder line occurs after installCaptureControl and joiner setup. It is NOT admission evidence.
         if (line.startsWith("[bot] recording until ")) {
-          ready = true; state = "running";
+          ready = true; state = "running"; waiting = true;
           try { persist(); } catch (error) { stateError = error; }
           publishPrivate();
           requestTick();

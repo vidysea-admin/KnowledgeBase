@@ -176,3 +176,30 @@ test("D-264: a failed recording tells the log sink why (message, then stderr tai
   assert.ok(!JSON.stringify(store.summary("a", id)).includes("no audio"), "the job record never carries stderr");
   assert.equal(store.summary("a", id)?.state, "failed");
 }));
+test("D-265 W2: waitingAt is stamped on the 'recording until' line (once), endedAt when the job finishes; the summary carries both", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "manual-worker-tl-"));
+  let t = Date.parse("2026-10-14T10:00:00.000Z");
+  const store = new ManualJobStore(dir, () => new Date(t));
+  const req = store.create("a", { meetingUrl: "https://meet.google.com/abc-defg-hij", meetingKey: "meet:abc-defg-hij", platform: "meet" }, "2026-10-14T11:00:00.000Z");
+  try {
+    let line!: (line: string) => void, finish!: () => void;
+    const running = runManualWorker("/root", store, "a", req.jobId, { schedule: () => () => {}, launch: async (_r, _a, _e, onLine) => { line = onLine; await new Promise<void>(resolve => { finish = resolve; }); } });
+    await flush();
+    assert.equal(store.summary("a", req.jobId)!.waitingAt, undefined, "before the door line there is no waitingAt");
+    t += 5_000; line("[bot] recording until 11:00");
+    assert.equal(store.summary("a", req.jobId)!.waitingAt, "2026-10-14T10:00:05.000Z");
+    assert.equal(store.summary("a", req.jobId)!.endedAt, undefined);
+    t += 60_000; line("[bot] admitted to the meeting (seen in call)");
+    assert.equal(store.summary("a", req.jobId)!.waitingAt, "2026-10-14T10:00:05.000Z", "later writes never move waitingAt");
+    t += 60_000; finish(); await running;
+    const done = store.summary("a", req.jobId)!;
+    assert.equal(done.state, "completed"); assert.equal(done.waitingAt, "2026-10-14T10:00:05.000Z"); assert.equal(done.endedAt, "2026-10-14T10:02:05.000Z");
+    // The record keeps only timestamps: no URL, no nonce.
+    assert.ok(!JSON.stringify(store.list("a")).includes("meet.google.com"));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test("D-265 W2: a job that fails before the door line has endedAt and no waitingAt", async () => fixture(async (store, id) => {
+  await runManualWorker("/root", store, "a", id, { schedule: () => () => {}, launch: async () => { throw new Error("boom"); } });
+  const s = store.summary("a", id)!;
+  assert.equal(s.state, "failed"); assert.equal(s.waitingAt, undefined); assert.equal(s.endedAt, "2026-10-14T10:00:00.000Z");
+}));

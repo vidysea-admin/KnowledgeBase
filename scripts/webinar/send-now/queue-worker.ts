@@ -18,12 +18,14 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
-import { CaptureJobQueue, type CaptureJobDoc } from "../../../apps/api/src/join-rules/capture-job-queue.js";
+import { CAPTURE_JOB_ID, CAPTURE_STATES, CaptureJobQueue, type CaptureJobDoc, type CaptureJobSummary } from "../../../apps/api/src/join-rules/capture-job-queue.js";
 import { requireDatabaseName } from "../../../apps/api/src/db-name.js";
 import { servedTenants } from "../../../apps/api/src/join-rules/send-now-queue.js";
 import { redactSecrets } from "../../../packages/meeting-bot/src/capture/record-finalize.js";
 import { defaultManualWorkerDeps, runManualWorker, type ManualWorkerDeps } from "../../../packages/meeting-bot/src/manual-jobs/worker.js";
 import { assertCaptureHostIdSetting } from "../../../packages/meeting-bot/src/capture/workspace/capture-slot-readiness.js";
+import { loadAutojoinConfig } from "../../../packages/meeting-bot/src/autojoin/config.js";
+import { createGwsRunner, sendAlertEmail, type AutojoinGwsRunner } from "../../../packages/meeting-bot/src/autojoin/gws-channels.js";
 import { QueueJobMirror } from "./queue-store.js";
 
 /** The slice of the driver used here, typed from the queue's own Db so no second `mongodb` copy is resolved for types. */
@@ -60,6 +62,56 @@ export function redactRecorderLine(line: string): string {
     .slice(0, 400);
 }
 
+/** Sends one mail to the alert mailbox, or throws the reason it did not (the caller logs "mail skipped" and carries on). */
+export type JobMailer = (subject: string, body: string) => Promise<void>;
+/** The existing alert path (D-265 W2): LKB_ALERT_EMAIL=1 + LKB_ALERT_EMAIL_TO, sent through gws as the autojoin alerts are. */
+export function createAlertMailer(repoRoot: string, env: NodeJS.ProcessEnv = process.env, gws?: AutojoinGwsRunner): JobMailer {
+  return async (subject, body) => {
+    const cfg = loadAutojoinConfig(repoRoot, env);
+    if (!cfg.alerts.email || !cfg.alerts.emailTo) throw new Error("email alerts are off (needs LKB_ALERT_EMAIL=1 and LKB_ALERT_EMAIL_TO)");
+    await sendAlertEmail(gws ?? createGwsRunner(repoRoot, env), cfg.alerts.emailTo, subject, body);
+  };
+}
+
+/** Wall-clock time in India Standard Time (UTC+5:30, no daylight saving), computed by hand so it needs no ICU data. */
+const ist = (iso: string) => new Date(Date.parse(iso) + 330 * 60_000).toISOString();
+export const istClock = (iso: string): string => ist(iso).slice(11, 16);
+const istStamp = (iso: string): string => `${ist(iso).slice(0, 10)} ${ist(iso).slice(11, 16)} IST`;
+const valid = (v: string | undefined): v is string => typeof v === "string" && Number.isFinite(Date.parse(v));
+const minutes = (from: string, to: string) => Math.max(0, Math.round((Date.parse(to) - Date.parse(from)) / 60_000));
+
+type Timeline = Pick<CaptureJobSummary, "jobId" | "platform" | "state" | "requestedAt" | "waitingAt" | "joinedAt" | "endedAt"> & { joined?: string };
+/** The fields come from stored job data, which is not trusted: only values of a fixed shape reach a mail. Never the meeting URL, code, passcode or recorder output (B10). */
+const safe = {
+  platform: (v: string) => /^[a-z-]{1,32}$/.test(v) ? v : "unknown",
+  state: (v: string) => (CAPTURE_STATES as readonly string[]).includes(v) ? v : "unknown",
+  id: (v: string) => CAPTURE_JOB_ID.test(v) ? v : "(unrecognised id)",
+};
+
+/** The one mail sent when a job ends: the timeline in IST, the final state, the job id. */
+export function jobSummaryMail(job: Timeline): { subject: string; body: string } {
+  const platform = safe.platform(job.platform), state = safe.state(job.state);
+  const admitted = (job.joined === undefined || job.joined === "yes" || job.joined === "assumed") && valid(job.joinedAt);
+  const lines = [
+    `Job: ${safe.id(job.jobId)}`, `Platform: ${platform}`, `Final state: ${state}`,
+    `Sent: ${valid(job.requestedAt) ? istStamp(job.requestedAt) : "unknown"}`,
+    `Reached the door: ${valid(job.waitingAt) ? istStamp(job.waitingAt) : "never"}`,
+    `Admitted: ${admitted ? istStamp(job.joinedAt!) : "not admitted"}`,
+    `Ended: ${valid(job.endedAt) ? istStamp(job.endedAt) : "unknown"}`,
+  ];
+  const doorEnd = admitted ? job.joinedAt : job.endedAt;
+  if (valid(job.waitingAt) && valid(doorEnd)) lines.push(`Waited at the door: ${minutes(job.waitingAt, doorEnd)} min`);
+  return { subject: `[KB bot] ${platform} job ${state}: ${admitted ? `admitted ${istClock(job.joinedAt!)}` : "not admitted"}`, body: lines.join("\n") + "\n" };
+}
+function doorWaitMail(job: { jobId: string; platform: string }, waitingSince: Date, now: Date): { subject: string; body: string } {
+  return { subject: "[KB bot] waiting at the door for 10 min", body: [`Job: ${safe.id(job.jobId)}`, `Platform: ${safe.platform(job.platform)}`,
+    `Reached the door: ${istStamp(waitingSince.toISOString())}`, `Now: ${istStamp(now.toISOString())}`, "Still not admitted; the host may need to let the bot in.", ""].join("\n") };
+}
+/** Door-watch cadence, the wait before the one door mail, and the cap on a hung mail transport. */
+export const DOOR_WATCH_MS = 15_000;
+export const DOOR_WAIT_MS = 10 * 60_000;
+const MAIL_TIMEOUT_MS = 45_000;
+
 export function parseArgs(argv: readonly string[]): { maxWaitS: number } {
   if (argv[0] !== "--once") throw new Error("usage: queue-worker.ts --once [--max-wait-s N]");
   if (argv.length === 1) return { maxWaitS: 0 };
@@ -76,6 +128,12 @@ export interface QueueWorkerOptions {
   stop?: AbortSignal;
   /** The environment checked before any claim (default process.env). */
   env?: NodeJS.ProcessEnv;
+  /** D-265 W2: sends the door-wait and job-summary mails (tests inject a fake; default: the alert-mailbox path). */
+  mailer?: JobMailer;
+  /** Door-wait threshold (default 10 min). */
+  doorWaitMs?: number;
+  /** Runs `fn` every DOOR_WATCH_MS while the job runs (default setInterval); a test drives it by hand. */
+  watch?: (fn: () => void, ms: number) => () => void;
 }
 export type QueueWorkerResult = { job: null } | { job: string; state: string };
 
@@ -97,6 +155,23 @@ export async function runQueueOnce(o: QueueWorkerOptions): Promise<QueueWorkerRe
   log(`[send-now-queue] claimed ${job._id} (${job.platform})`);
   const mirror = o.mirror?.(job, ownerId) ?? new QueueJobMirror(o.queue, job, ownerId);
   mirror.start();
+  // Mail never affects the job: any failure is one log line, and a hung transport is cut off.
+  const mailer = o.mailer ?? createAlertMailer(o.root, o.env ?? process.env);
+  const send = async (message: { subject: string; body: string }) => {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([mailer(message.subject, message.body), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("mail transport timed out")), MAIL_TIMEOUT_MS); timer.unref?.(); })]);
+    } catch (error) {
+      log(`[send-now-queue] mail skipped: ${redactRecorderLine(error instanceof Error ? error.message : "failed").slice(0, 120)}`);
+    } finally { if (timer) clearTimeout(timer); }
+  };
+  let doorMail: Promise<void> | undefined;   // set once: the door mail goes out at most once per job
+  const stopWatch = (o.watch ?? ((fn, ms) => { const t = setInterval(fn, ms); t.unref?.(); return () => clearInterval(t); }))(() => {
+    if (doorMail) return;
+    const door = mirror.door(), now = o.queue.now();
+    if (!door.waitingSince || door.admitted || now.getTime() - door.waitingSince.getTime() < (o.doorWaitMs ?? DOOR_WAIT_MS)) return;
+    doorMail = send(doorWaitMail({ jobId: job!._id, platform: job!.platform }, door.waitingSince, now));
+  }, DOOR_WATCH_MS);
   const onStop = () => { log(`[send-now-queue] ${job!._id} interrupted by shutdown`); void mirror.interrupt(); };
   if (o.stop?.aborted) onStop(); else o.stop?.addEventListener("abort", onStop, { once: true });
   let final = "failed";
@@ -108,9 +183,13 @@ export async function runQueueOnce(o: QueueWorkerOptions): Promise<QueueWorkerRe
     mirror.writeProgress(mirror.request, "failed");
   } finally {
     o.stop?.removeEventListener("abort", onStop);
+    stopWatch();
     await mirror.close();
-    final = (await o.queue.detail(job.tenantId, job._id))?.state ?? "unknown";
+    const ended = await o.queue.detail(job.tenantId, job._id);
+    final = ended?.state ?? "unknown";
     log(`[send-now-queue] ${job._id} finished: ${final}`);
+    await doorMail;
+    await send(jobSummaryMail(ended ?? { jobId: job._id, platform: job.platform, state: "unknown", requestedAt: job.requestedAt }));
   }
   return { job: job._id, state: final };
 }

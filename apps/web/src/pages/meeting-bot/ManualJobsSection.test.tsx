@@ -51,3 +51,20 @@ test("a joined value outside the four known ones is refused", async () => {
   render(<ManualJobsSection apiKey="k" refresh={0} />);
   await waitFor(() => expect(screen.queryByText(/meet — running/)).toBeNull());
 });
+test("D-265 W2: the list shows each job's timeline as local times with how long the bot waited at the door", async () => {
+  const jobs = [
+    { ...job, state: "completed", joined: "yes", requestedAt: "2026-11-28T11:35:36Z", waitingAt: "2026-11-28T11:36:10Z", joinedAt: "2026-11-28T11:40:45Z", endedAt: "2026-11-28T12:30:00Z" },
+    { ...job, jobId: "send-now-20261014100000-bbbbbb", state: "failed", joined: "no", requestedAt: "2026-11-28T11:35:36Z", waitingAt: "2026-11-28T11:36:00Z", endedAt: "2026-11-28T11:51:00Z" },
+    { ...job, jobId: "send-now-20261014100000-cccccc", state: "queued", joined: "unknown", requestedAt: "2026-11-28T11:35:36Z", waitingAt: "junk", endedAt: 5 },
+  ];
+  vi.stubGlobal("fetch", vi.fn(async () => reply({ jobs })));
+  render(<ManualJobsSection apiKey="k" refresh={0} />);
+  const first = await screen.findByText(/^Sent \d.*at the door \d.*admitted \d.*ended \d/);
+  expect(first.textContent).toContain("waited 5 min at the door");
+  const second = screen.getByText(/waited 15 min at the door/);
+  expect(second.textContent).toContain("not admitted"); expect(second.textContent).toMatch(/ended \d/);
+  // a malformed stamp is dropped (the job shows only when it was sent); the main line is unchanged
+  expect(screen.getAllByText(/^Sent /)).toHaveLength(3);
+  expect(screen.getByText(`meet — queued — meeting admission unknown — send-now-20261014100000-cccccc`)).toBeInTheDocument();
+  expect(document.body.textContent).not.toContain("private-");
+});

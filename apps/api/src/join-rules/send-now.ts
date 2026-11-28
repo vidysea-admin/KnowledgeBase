@@ -52,6 +52,8 @@ export interface ManualJobValue {
   jobId: string; platform: string;
   state: "queued" | "launching" | "running" | "cancel-requested" | "cancel-acknowledged" | "cancelled" | "completed" | "failed" | "unknown";
   requestedAt: string; updatedAt: string; joined: JoinedValue; joinedAt?: string;
+  /** D-265 W2 timeline stamps (ISO). */
+  waitingAt?: string; endedAt?: string;
 }
 /** Admission as the recorder reported it (2026-11-28): yes = seen in call, assumed = D-167, no = ended without admission. */
 export type JoinedValue = "yes" | "assumed" | "no" | "unknown";
@@ -63,7 +65,8 @@ function publicManualJob(job: ManualJobValue): ManualJobValue {
   if (!job || !JOB_ID_PATTERN.test(job.jobId) || !/^[a-z-]{1,32}$/.test(job.platform) || !MANUAL_JOB_STATES.includes(job.state) || !JOINED_VALUES.includes(job.joined) ||
     typeof job.requestedAt !== "string" || typeof job.updatedAt !== "string" || !Number.isFinite(Date.parse(job.requestedAt)) || !Number.isFinite(Date.parse(job.updatedAt))) throw new Error("manual job response unavailable");
   return { jobId: job.jobId, platform: job.platform, state: job.state, requestedAt: job.requestedAt, updatedAt: job.updatedAt, joined: job.joined,
-    ...((job.joined === "yes" || job.joined === "assumed") && isIso(job.joinedAt) ? { joinedAt: job.joinedAt } : {}) };
+    ...((job.joined === "yes" || job.joined === "assumed") && isIso(job.joinedAt) ? { joinedAt: job.joinedAt } : {}),
+    ...(isIso(job.waitingAt) ? { waitingAt: job.waitingAt } : {}), ...(isIso(job.endedAt) ? { endedAt: job.endedAt } : {}) };
 }
 export type SendNowJobState = "launching" | "running" | "not-running";
 export type SendNowStatusValue =

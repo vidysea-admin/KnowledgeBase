@@ -203,3 +203,21 @@ test("minting: send-now is never in a default key; it is issued only when asked 
   const src = readFileSync(new URL("../../../../scripts/mint-key.mjs", import.meta.url), "utf8");
   assert.ok(/scopesFromArgv\(process\.argv/.test(src) && !/ALL_SCOPES/.test(src), "mint-key mints exactly what scopesFromArgv returns");
 });
+
+test("D-265 W2: the manual-jobs list carries waitingAt and endedAt (ISO only) and nothing private", async () => {
+  const f = fake();
+  const JOB_ID = "send-now-20261128170536-abcdef";
+  const row = { jobId: JOB_ID, platform: "meet", state: "completed", requestedAt: "2026-11-28T11:35:36.000Z", updatedAt: "2026-11-28T12:00:00.000Z", joined: "yes",
+    joinedAt: "2026-11-28T11:40:45.000Z", waitingAt: "2026-11-28T11:36:10.000Z", endedAt: "2026-11-28T12:00:00.000Z", meetingUrl: "https://meet.google.com/abc-defg-hij?pwd=zz", nonce: "n" };
+  const bad = { ...row, jobId: "send-now-20261128170537-abcdef", waitingAt: "not a date", endedAt: 5 };
+  f.deps = { ...f.deps, manualJobs: { list: () => [row, bad] as never, detail: () => null, cancel: () => null } };
+  const s = await startTestServer(buildTestDeps({ keyStore: fakeKeyStore(KEYS), calendar: { ...fakeCalendarReadDeps(), sendNow: f.deps } }));
+  try {
+    const r = await fetch(`${s.baseUrl}/calendar/send-now/jobs`, { headers: { authorization: "Bearer a-key" } });
+    assert.equal(r.status, 200);
+    const body = await r.json() as { jobs: Record<string, unknown>[] };
+    assert.equal(body.jobs[0]!.waitingAt, row.waitingAt); assert.equal(body.jobs[0]!.endedAt, row.endedAt);
+    assert.equal(body.jobs[1]!.waitingAt, undefined); assert.equal(body.jobs[1]!.endedAt, undefined);
+    assert.ok(!JSON.stringify(body).includes("meet.google.com") && !JSON.stringify(body).includes("nonce"));
+  } finally { await s.close(); }
+});

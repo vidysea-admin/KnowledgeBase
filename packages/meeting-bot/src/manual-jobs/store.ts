@@ -12,11 +12,13 @@ export interface ManualRequest {
   version: 1; tenantId: string; jobId: string; nonce: string; meetingUrl: string; meetingKey: string;
   platform: string; until: string; requestedAt: string;
 }
-export interface ManualProgress { version: 1; tenantId: string; jobId: string; nonce: string; state: ManualState; updatedAt: string; recorderReady?: boolean }
+export interface ManualProgress { version: 1; tenantId: string; jobId: string; nonce: string; state: ManualState; updatedAt: string; recorderReady?: boolean; waitingAt?: string; endedAt?: string }
 /** The file store always reports "unknown"; the hosted queue reports yes/assumed/no (apps/api capture-job-queue.ts). */
 export type ManualJoined = "yes" | "assumed" | "no" | "unknown";
 export const MANUAL_JOINED: readonly ManualJoined[] = ["yes", "assumed", "no", "unknown"];
-export interface ManualSummary { jobId: string; platform: string; state: ManualState; requestedAt: string; updatedAt: string; joined: ManualJoined; joinedAt?: string }
+export interface ManualSummary { jobId: string; platform: string; state: ManualState; requestedAt: string; updatedAt: string; joined: ManualJoined; joinedAt?: string;
+  /** D-265 W2 timeline: when the bot reached the meeting door (first "recording until" line) and when the job reached a terminal state. */
+  waitingAt?: string; endedAt?: string }
 const object = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const iso = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d\d-\d\dT/.test(v) && Number.isFinite(Date.parse(v));
 const present = (file: string) => {
@@ -58,7 +60,8 @@ export class ManualJobStore {
     if (!present(file)) return null;
     const v = this.read(file);
     if (!object(v) || v.version !== 1 || v.tenantId !== req.tenantId || v.jobId !== req.jobId || v.nonce !== req.nonce ||
-      !MANUAL_STATES.includes(v.state as ManualState) || !iso(v.updatedAt) || (v.recorderReady !== undefined && typeof v.recorderReady !== "boolean")) throw new Error("manual job progress unavailable");
+      !MANUAL_STATES.includes(v.state as ManualState) || !iso(v.updatedAt) || (v.recorderReady !== undefined && typeof v.recorderReady !== "boolean") ||
+      (v.waitingAt !== undefined && !iso(v.waitingAt)) || (v.endedAt !== undefined && !iso(v.endedAt))) throw new Error("manual job progress unavailable");
     return v as unknown as ManualProgress;
   }
   cancellation(req: ManualRequest): boolean {
@@ -77,7 +80,8 @@ export class ManualJobStore {
     if (!terminalManualState(state) && this.now().getTime() - Date.parse(updatedAt) > 15_000) state = "unknown";
     if (!terminalManualState(state) && state !== "unknown" && this.cancellation(req) && state !== "cancel-acknowledged") state = "cancel-requested";
     // No URL, meeting key, passcode, path, process id, generation, token or raw error leaves the store.
-    return { jobId, platform: req.platform, state, requestedAt: req.requestedAt, updatedAt, joined: "unknown" };
+    return { jobId, platform: req.platform, state, requestedAt: req.requestedAt, updatedAt, joined: "unknown",
+      ...(progress?.waitingAt ? { waitingAt: progress.waitingAt } : {}), ...(terminalManualState(state) && progress?.endedAt ? { endedAt: progress.endedAt } : {}) };
   }
   /** Cancel intent does not prove a recorder exists; retain the worker's readiness separately. */
   recorderState(tenantId: string, jobId: string): ManualState | null {
@@ -143,11 +147,19 @@ export class ManualJobStore {
     try { writeFileSync(temp, JSON.stringify(value), { flag: "wx", mode: 0o600 }); linkSync(temp, file); }
     finally { rmSync(temp, { force: true }); }
   }
-  /** `_joined` is the worker's admission evidence; the laptop file store does not keep it (its summary stays "unknown"). */
-  writeProgress(req: ManualRequest, state: ManualState, recorderReady?: boolean, _joined?: "pending" | "yes" | "assumed"): void {
+  /** `_joined` is the worker's admission evidence; the laptop file store does not keep it (its summary stays "unknown").
+   * `waiting` (D-265 W2): the recorder reached the meeting door; waitingAt is stamped on the FIRST such write and never moves.
+   * endedAt is stamped on the first terminal write. */
+  writeProgress(req: ManualRequest, state: ManualState, recorderReady?: boolean, _joined?: "pending" | "yes" | "assumed", waiting?: boolean): void {
     const actual = this.readRequest(req.tenantId, req.jobId);
     if (!actual || actual.nonce !== req.nonce || !MANUAL_STATES.includes(state)) throw new Error("manual worker ownership refused");
-    this.atomic(this.file(req.tenantId, req.jobId, ".state"), { version: 1, tenantId: req.tenantId, jobId: req.jobId, nonce: req.nonce, state, updatedAt: this.now().toISOString(), ...(recorderReady === undefined ? {} : { recorderReady }) });
+    const at = this.now().toISOString();
+    let before: ManualProgress | null = null;
+    try { before = this.progress(req); } catch { before = null; }   // an unreadable old state never blocks the new write
+    const waitingAt = before?.waitingAt ?? (waiting ? at : undefined);
+    const endedAt = terminalManualState(state) ? before?.endedAt ?? at : undefined;
+    this.atomic(this.file(req.tenantId, req.jobId, ".state"), { version: 1, tenantId: req.tenantId, jobId: req.jobId, nonce: req.nonce, state, updatedAt: at,
+      ...(recorderReady === undefined ? {} : { recorderReady }), ...(waitingAt ? { waitingAt } : {}), ...(endedAt ? { endedAt } : {}) });
   }
   claimWorker(req: ManualRequest): () => void {
     const actual = this.readRequest(req.tenantId, req.jobId);

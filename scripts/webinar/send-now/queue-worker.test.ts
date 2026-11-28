@@ -12,7 +12,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { CAPTURE_JOBS, CaptureJobQueue } from "../../../apps/api/src/join-rules/capture-job-queue.js";
 import { createQueuedSendNowDeps } from "../../../apps/api/src/join-rules/send-now-queue.js";
 import type { ManualWorkerDeps } from "../../../packages/meeting-bot/src/manual-jobs/worker.js";
-import { parseArgs, recordArgsFor, redactRecorderLine, runQueueOnce } from "./queue-worker.js";
+import { istClock, jobSummaryMail, parseArgs, recordArgsFor, redactRecorderLine, runQueueOnce, type JobMailer } from "./queue-worker.js";
+import { QueueJobMirror } from "./queue-store.js";
 
 /** Typed from the queue, so the test never resolves a second `mongodb` copy for types. */
 type Db = ConstructorParameters<typeof CaptureJobQueue>[0];
@@ -40,7 +41,8 @@ async function withQueued(fn: (ctx: { db: Db; queue: CaptureJobQueue; jobId: str
     await fn({ db, queue: new CaptureJobQueue(db), jobId });
   } finally { await db.dropDatabase(); }
 }
-const quiet = { log: () => {}, sleep: async () => {} };
+/** `mailer` is always injected: no test here may reach the real gws, whatever the developer shell exports. */
+const quiet = { log: () => {}, sleep: async () => {}, mailer: (async () => {}) as JobMailer };
 const noTicks = { schedule: () => () => {} };
 
 test("args and record flags: --index only on explicit opt-in", () => {
@@ -90,7 +92,7 @@ test("cancel from the API while recording reaches the recorder through the poll 
 
 test("a recorder that fails ends the job failed, with no URL or passcode in the worker log", { skip }, () => withQueued(async ({ queue, jobId }) => {
   const lines: string[] = [];
-  const result = await runQueueOnce({ queue, tenants: ["a"], root, maxWaitS: 0, recordArgs: [], log: line => lines.push(line), sleep: async () => {},
+  const result = await runQueueOnce({ queue, tenants: ["a"], root, maxWaitS: 0, recordArgs: [], mailer: quiet.mailer, log: line => lines.push(line), sleep: async () => {},
     deps: { ...noTicks, launch: async () => { throw new Error("https://meet.google.com/abc-defg-hij?pwd=secret"); } } });
   assert.deepEqual(result, { job: jobId, state: "failed" });
   assert.ok(lines.length >= 2 && !lines.join("\n").includes("secret") && !lines.join("\n").includes("meet.google"));
@@ -98,7 +100,7 @@ test("a recorder that fails ends the job failed, with no URL or passcode in the 
 
 test("nothing queued for a served tenant: waits until the deadline, claims nothing", { skip }, () => withQueued(async ({ queue, db }) => {
   let sleeps = 0;
-  const result = await runQueueOnce({ queue, tenants: ["other"], root, maxWaitS: 1, recordArgs: [], pollMs: 300,
+  const result = await runQueueOnce({ queue, tenants: ["other"], root, maxWaitS: 1, recordArgs: [], mailer: quiet.mailer, pollMs: 300,
     log: () => {}, sleep: ms => { sleeps++; return new Promise(resolve => setTimeout(resolve, ms)); }, deps: { ...noTicks, launch: async () => { throw new Error("must not launch"); } } });
   assert.deepEqual(result, { job: null });
   assert.ok(sleeps >= 2);
@@ -214,7 +216,7 @@ test("masterclass 2026-11-28: recorder lines are redacted (no link, host, token 
 
 test("masterclass 2026-11-28: the hosted worker logs the recorder's redacted lines, so a failed job shows why", { skip }, () => withQueued(async ({ queue, jobId }) => {
   const lines: string[] = [];
-  await runQueueOnce({ queue, tenants: ["a"], root, maxWaitS: 0, recordArgs: [], log: line => lines.push(line), sleep: async () => {},
+  await runQueueOnce({ queue, tenants: ["a"], root, maxWaitS: 0, recordArgs: [], mailer: quiet.mailer, log: line => lines.push(line), sleep: async () => {},
     deps: { ...noTicks, launch: async (_r, _a, _e, onLine) => { onLine("[finalize] transcript failed: https://x.example/?pwd=secret");
       throw Object.assign(new Error("exit 1"), { stderrTail: ["selenium TimeoutException: navigating to us06web.zoom.us/j/86151605223?pwd=secret", "lkb capture failed: no_audio"] }); } } });
   assert.ok(lines.includes(`[recorder ${jobId}] [failed] exit 1`), lines.join(" | "));
@@ -223,3 +225,123 @@ test("masterclass 2026-11-28: the hosted worker logs the recorder's redacted lin
   assert.ok(lines.some(l => l === `[recorder ${jobId}] [finalize] transcript failed: [link]`), lines.join(" | "));
   assert.ok(!lines.join(" | ").includes("secret"));
 }));
+
+// ---- D-265 W2: job timeline and mail ----
+const SECRETS = ["abc-defg-hij", "pwd", "secret", "meet.google.com", "https://", "passcode"];
+const noLeak = (text: string) => { for (const s of SECRETS) assert.ok(!text.toLowerCase().includes(s), `mail leaks ${s}: ${text}`); };
+
+test("D-265 W2: IST clock and the summary mail are fixed-shape and carry no meeting data", () => {
+  assert.equal(istClock("2026-11-28T11:40:45.000Z"), "17:10");
+  assert.equal(istClock("2026-11-28T20:00:00.000Z"), "01:30", "wraps past midnight");
+  const done = jobSummaryMail({ jobId: "send-now-20261128113536-abcdef", platform: "meet", state: "completed", requestedAt: "2026-11-28T11:35:36.000Z",
+    waitingAt: "2026-11-28T11:36:10.000Z", joinedAt: "2026-11-28T11:40:45.000Z", endedAt: "2026-11-28T12:30:00.000Z" });
+  assert.equal(done.subject, "[KB bot] meet job completed: admitted 17:10");
+  assert.match(done.body, /send-now-20261128113536-abcdef/); assert.match(done.body, /17:05/); assert.match(done.body, /IST/); assert.match(done.body, /completed/);
+  const no = jobSummaryMail({ jobId: "send-now-20261128113536-abcdef", platform: "zoom", state: "failed", requestedAt: "2026-11-28T11:35:36.000Z", endedAt: "2026-11-28T12:00:00.000Z" });
+  assert.equal(no.subject, "[KB bot] zoom job failed: not admitted");
+  // A hostile platform string (job data is not trusted) never reaches the subject.
+  const hostile = jobSummaryMail({ jobId: "send-now-20261128113536-abcdef", platform: "https://meet.google.com/abc-defg-hij?pwd=secret", state: "failed", requestedAt: "2026-11-28T11:35:36.000Z" });
+  noLeak(hostile.subject + hostile.body);
+});
+
+test("D-265 W2: the timeline reaches capture_jobs: waitingAt on the door line, joinedAt on admission, endedAt at the end", { skip }, () => withQueued(async ({ queue, jobId }) => {
+  const deps: ManualWorkerDeps = { ...noTicks, async launch(_root, _args, _env, onLine) {
+    onLine("[bot] recording until 11:00");
+    await new Promise(resolve => setTimeout(resolve, 150));
+    onLine("[bot] admitted to the meeting (seen in call)");
+    await new Promise(resolve => setTimeout(resolve, 150));
+  } };
+  await runQueueOnce({ queue, tenants: ["a"], root, maxWaitS: 0, recordArgs: [], deps, ...quiet });
+  const done = (await queue.detail("a", jobId))!;
+  assert.ok(done.waitingAt && done.joinedAt && done.endedAt, JSON.stringify(done));
+  assert.ok(done.waitingAt! <= done.joinedAt! && done.joinedAt! <= done.endedAt!);
+  assert.ok(Date.parse(done.waitingAt!) >= Date.parse(done.requestedAt));
+}));
+
+function mailFixture() {
+  const sent: { subject: string; body: string }[] = [], logs: string[] = [];
+  const mailer: JobMailer = async (subject, body) => { sent.push({ subject, body }); };
+  return { sent, logs, mailer, log: (l: string) => logs.push(l) };
+}
+
+test("D-265 W2: ONE summary mail when the job ends, no link, code or passcode even when job data and recorder errors carry them", { skip }, () => withQueued(async ({ queue, jobId }) => {
+  const m = mailFixture();
+  const deps: ManualWorkerDeps = { ...noTicks, async launch(_root, _args, _env, onLine) {
+    onLine("[bot] recording until 11:00"); onLine("[bot] admitted to the meeting (seen in call)");
+    throw Object.assign(new Error("https://meet.google.com/abc-defg-hij?pwd=secret"), { stderrTail: ["passcode secret abc-defg-hij"] });
+  } };
+  const result = await runQueueOnce({ queue, tenants: ["a"], root, maxWaitS: 0, recordArgs: [], deps, sleep: async () => {}, log: m.log, mailer: m.mailer });
+  assert.deepEqual(result, { job: jobId, state: "failed" });
+  assert.equal(m.sent.length, 1);
+  assert.match(m.sent[0]!.subject, /^\[KB bot\] meet job failed: admitted \d\d:\d\d$/);
+  assert.ok(m.sent[0]!.body.includes(jobId));
+  noLeak(m.sent[0]!.subject + "\n" + m.sent[0]!.body);
+  assert.ok(!/abc-defg|secret|meet\.google/.test(m.logs.join("\n")), "the worker log is redacted too");
+}));
+
+test("D-265 W2: a job that never got in is mailed as not admitted", { skip }, () => withQueued(async ({ queue }) => {
+  const m = mailFixture();
+  const deps: ManualWorkerDeps = { ...noTicks, async launch(_root, _args, _env, onLine) { onLine("[bot] recording until 11:00"); throw new Error("admission_timeout"); } };
+  await runQueueOnce({ queue, tenants: ["a"], root, maxWaitS: 0, recordArgs: [], deps, sleep: async () => {}, log: m.log, mailer: m.mailer });
+  assert.equal(m.sent.length, 1); assert.equal(m.sent[0]!.subject, "[KB bot] meet job failed: not admitted");
+}));
+
+test("D-265 W2: 10 min at the door without admission sends ONE door mail (fake clock); the summary still follows once", { skip }, () => withQueued(async ({ db, jobId }) => {
+  const clock = { t: Date.now() }, q = new CaptureJobQueue(db, () => new Date(clock.t)), m = mailFixture();
+  let door!: () => void;
+  const timers = { every: () => () => {}, sleep: async () => {} };
+  const deps: ManualWorkerDeps = { ...noTicks, async launch(_root, _args, _env, onLine) {
+    onLine("[bot] recording until 11:00");
+    clock.t += 9 * 60_000; door(); await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(m.sent.length, 0, "9 min is not yet 10");
+    clock.t += 2 * 60_000; door(); door(); await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(m.sent.length, 1, "exactly one door mail");
+    door(); await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(m.sent.length, 1, "never twice for one job");
+  } };
+  await runQueueOnce({ queue: q, tenants: ["a"], root, maxWaitS: 0, recordArgs: [], deps, sleep: async () => {}, log: m.log, mailer: m.mailer,
+    mirror: (job, owner) => new QueueJobMirror(q, job, owner, timers), watch: fn => { door = fn; return () => {}; } });
+  assert.equal(m.sent[0]!.subject, "[KB bot] waiting at the door for 10 min");
+  assert.ok(m.sent[0]!.body.includes(jobId)); noLeak(m.sent[0]!.body);
+  assert.equal(m.sent.length, 2); assert.equal(m.sent[1]!.subject, "[KB bot] meet job completed: not admitted");
+}));
+
+test("D-265 W2: no door mail once admitted, and none before the door line", { skip }, () => withQueued(async ({ db }) => {
+  const clock = { t: Date.now() }, q = new CaptureJobQueue(db, () => new Date(clock.t)), m = mailFixture();
+  let door!: () => void;
+  const timers = { every: () => () => {}, sleep: async () => {} };
+  const deps: ManualWorkerDeps = { ...noTicks, async launch(_root, _args, _env, onLine) {
+    clock.t += 30 * 60_000; door();   // before the door line: nothing to report
+    onLine("[bot] recording until 11:00"); onLine("[bot] admitted to the meeting (seen in call)");
+    clock.t += 15 * 60_000; door(); await new Promise(resolve => setTimeout(resolve, 20));
+  } };
+  await runQueueOnce({ queue: q, tenants: ["a"], root, maxWaitS: 0, recordArgs: [], deps, sleep: async () => {}, log: m.log, mailer: m.mailer,
+    mirror: (job, owner) => new QueueJobMirror(q, job, owner, timers), watch: fn => { door = fn; return () => {}; } });
+  assert.equal(m.sent.length, 1, m.sent.map(x => x.subject).join(" | "));
+  assert.match(m.sent[0]!.subject, /^\[KB bot\] meet job completed: admitted \d\d:\d\d$/);
+}));
+
+test("D-265 W2: a failing or throwing mailer never changes the job; one 'mail skipped' line says why, without a link", { skip }, () => withQueued(async ({ queue, jobId }) => {
+  const logs: string[] = [];
+  const mailer: JobMailer = async () => { throw new Error("gws failed (1): quota at https://mail.example/x?pwd=secret"); };
+  const deps: ManualWorkerDeps = { ...noTicks, async launch(_root, _args, _env, onLine) { onLine("[bot] recording until 11:00"); } };
+  const result = await runQueueOnce({ queue, tenants: ["a"], root, maxWaitS: 0, recordArgs: [], deps, sleep: async () => {}, log: l => logs.push(l), mailer });
+  assert.deepEqual(result, { job: jobId, state: "completed" });
+  const skipped = logs.filter(l => l.startsWith("[send-now-queue] mail skipped: "));
+  assert.equal(skipped.length, 1, logs.join(" | ")); assert.ok(!skipped[0]!.includes("secret") && !skipped[0]!.includes("https://"));
+  assert.equal((await queue.detail("a", jobId))!.state, "completed");
+}));
+
+test("D-265 W2: the default mailer is off unless LKB_ALERT_EMAIL=1 and LKB_ALERT_EMAIL_TO are set, and says so; with both set it sends through gws", async () => {
+  const { createAlertMailer } = await import("./queue-worker.js");
+  // config/autojoin.json would switch email on, so the tests point the loader at a file that does not exist.
+  const NO_FILE = { LKB_AUTOJOIN_CONFIG: path.join(root, "no-such-autojoin.json") };
+  const off = createAlertMailer(root, NO_FILE);
+  await assert.rejects(off("s", "b"), /email alerts are off/);
+  const noTo = createAlertMailer(root, { ...NO_FILE, LKB_ALERT_EMAIL: "1" });
+  await assert.rejects(noTo("s", "b"), /email alerts are off/);
+  const calls: string[][] = [];
+  const on = createAlertMailer(root, { ...NO_FILE, LKB_ALERT_EMAIL: "1", LKB_ALERT_EMAIL_TO: "ops@example.com" }, async args => { calls.push(args); return ""; });
+  await on("[KB bot] x", "body");
+  assert.equal(calls.length, 1); assert.deepEqual(calls[0]!.slice(0, 4), ["gmail", "users", "messages", "send"]);
+});
