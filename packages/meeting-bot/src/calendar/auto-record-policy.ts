@@ -212,11 +212,13 @@ export function projectWebinarRegistrations(input: {
     if (!rawProof) continue;
     const proof = input.validate(rawProof, tenantId, checkedAt);
 
-    // D-268: every authenticated provider mail for the recorded webinar (the confirmation and any later reminder) belongs
-    // to this registration, so a reminder is never a second capture of the same webinar.
+    // D-268: every authenticated provider mail for the recorded webinar occurrence (the confirmation and any later reminder)
+    // belongs to this registration, so a reminder is never a second capture. Cycle 2: only for the same occurrence; a later
+    // occurrence or a reschedule of the same webinar id has another start and stays its own capture.
     const providerMail = (row: AutoRecordCandidateInput) => proof.provider !== undefined && proof.webinarId !== undefined &&
       (proof.phase === "awaiting-confirmation" || proof.phase === "confirmed") &&
-      row.senderAuthenticated === true && providerMailDomain(proof.provider, row.senderEmail) && providerMeetingId(proof.provider, row.meetingUrl) === proof.webinarId;
+      row.senderAuthenticated === true && providerMailDomain(proof.provider, row.senderEmail) && providerMeetingId(proof.provider, row.meetingUrl) === proof.webinarId &&
+      providerStartMatches(row.startTime, proof.startTime);
     const bound = reconciled.candidates.filter(row => (row.threadId === proof.threadId || (proof.provider !== undefined && row.messageId === proof.confirmationMessageId) ||
       (providerMail(row) && row.messageId !== undefined && row.messageId !== proof.sourceMessageId)) && row.messageId !== proof.sourceMessageId &&
       typeof row.messageId === "string" && /^[A-Za-z0-9_-]{1,256}$/.test(row.messageId) && isDirectWebinarJoin(row.meetingUrl, row.startTime ?? "") &&

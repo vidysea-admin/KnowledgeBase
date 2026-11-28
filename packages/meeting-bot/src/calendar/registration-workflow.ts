@@ -17,6 +17,8 @@ export const REGISTRATION_REASONS = [
   // D-268 (R1 fix cycle 1): caps, cross-mail ownership, held provider, id-less success page, visible captcha, foreign frames.
   "registration-capped", "registration-in-progress", "provider-not-supported", "registered-awaiting-confirmation-mail",
   "captcha-challenge", "unknown-frame",
+  // D-268 (R1 fix cycle 2): a capped candidate whose start came within 30 min; final, and alerts once.
+  "registration-capped-missed",
 ] as const;
 export type RegistrationReason = typeof REGISTRATION_REASONS[number];
 /** Rows a registration still owns raise no "needs-registration" alert (D-268); every other reason is a stop. */
@@ -144,6 +146,7 @@ function registrationConfigurationHash(config: any): string {
   ])).digest("hex");
 }
 
+const CAPPED_MISSED_MS = 30 * 60000;
 /** The caller owns the lane lock and commits every update before any external execution. */
 export async function runWebinarRegistrations(input: {
   state: {operations: Record<string, Record<string, any>>}; tenantId: string; candidates: AutoRecordCandidateInput[];
@@ -158,6 +161,8 @@ export async function runWebinarRegistrations(input: {
   expireUnconfirmed?: boolean;
   /** D-268: browser launches per tick and per sender domain / provider per day (defaults REGISTRATION_LIMITS). */
   limits?: RegistrationLimits;
+  /** D-268 cycle 2: no new browser launch once the cycle is aborted or this epoch-ms deadline (the tick's budget) has passed. */
+  signal?: AbortSignal; deadline?: number;
 }) {
   const {state, tenantId, candidates, now, update} = input;
   if (!input.acquisition) {
@@ -176,6 +181,13 @@ export async function runWebinarRegistrations(input: {
     return;
   }
   let launched = 0;
+  // D-268 cycle 2: a capped row is final once its start is within 30 min or passed (also after its end), whatever the cap says now.
+  for (const candidate of candidates) {
+    const key = input.acquisition.inventory.find(row => row.snapshot.id === candidate.id)?.reviewKey;
+    const own = key === undefined ? undefined : state.operations[key];
+    if (key !== undefined && own?.registrationReason === "registration-capped" && !own.registration &&
+      !(Date.parse(candidate.startTime ?? "") - Date.parse(now()) > CAPPED_MISSED_MS)) await update(key, {registrationReason: "registration-capped-missed"});
+  }
   for (const candidate of candidates) {
     if (!candidate.registrationOnly || candidate.status === "rejected" || candidate.cancelled ||
       (candidate.endTime && Date.parse(candidate.endTime) <= Date.parse(now()))) continue;
@@ -190,6 +202,9 @@ export async function runWebinarRegistrations(input: {
     }
     const inventory = input.acquisition.inventory.find(row => row.snapshot.id === candidate.id);
     if (!inventory || (priorRows.length && priorRows[0]![0] !== inventory.reviewKey)) continue;
+    const ownReason = state.operations[inventory.reviewKey]?.registrationReason;
+    const tooLate = !(Date.parse(candidate.startTime ?? "") - Date.parse(now()) > CAPPED_MISSED_MS);
+    if (ownReason === "registration-capped-missed") continue;
     const title = candidate.title.replace(/https?:\/\/\S+/gi, "[link removed]");
     const blocked = async (registrationReason: RegistrationReason) => update(inventory.reviewKey, {
       status: "action_required", reason: "needs-registration", title, registrationReason});
@@ -213,9 +228,11 @@ export async function runWebinarRegistrations(input: {
     if (configReason || !input.register) { await blocked(configReason ?? "configuration-invalid"); continue; }
     const configurationHash = registrationConfigurationHash(config);
     if (prior?.preSubmitEvidence.configurationHash === configurationHash) continue;
+    if (input.signal?.aborted || (input.deadline !== undefined && !(Date.parse(now()) < input.deadline))) break;
     // D-268: bounded before the durable submitting marker and any browser; a capped candidate retries on a later tick.
-    if (registrationCapped(state.operations, candidate, launched, new Date(now()).toISOString(), input.limits ?? REGISTRATION_LIMITS)) {
-      if (state.operations[inventory.reviewKey]?.registrationReason !== "registration-capped") await blocked("registration-capped");
+    if (registrationCapped(state.operations, candidate, launched, new Date(now()).toISOString(), {...REGISTRATION_LIMITS, ...input.limits})) {
+      const reason = tooLate ? "registration-capped-missed" : "registration-capped";
+      if (ownReason !== reason) await blocked(reason);
       continue;
     }
     const baselineMessageIds = [...new Set(candidates.map(row => row.messageId).filter((id): id is string => id !== undefined))];

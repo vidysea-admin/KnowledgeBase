@@ -204,7 +204,7 @@ def test_foreign_frames_in_or_over_the_form_stop():
     stopped(*attempt(page().replace("</form>", '</form><iframe src="https://widgets.example.org/frame"></iframe>')), "unknown_frame")
     stopped(*attempt(page('<iframe src="https://client-api.arkoselabs.com/fc/gc/?token=fixture"></iframe>')), "captcha_challenge")
     away = page().replace("</form>", '</form><iframe src="https://widgets.example.org/frame" data-rect="600,600,50,50"></iframe>')
-    assert attempt(away)[0]["status"] == "submitted", "a third-party frame away from the form is not a stop"
+    stopped(*attempt(away), "unknown_frame")  # D-268 cycle 2: any shown foreign frame anywhere on the page stops
 
 
 BADGE = ('<div class="grecaptcha-badge" data-rect="900,700,256,60"><iframe title="reCAPTCHA" data-rect="900,700,256,60"'
@@ -242,3 +242,77 @@ def test_no_captcha_solving_code_exists():
     source = (HERE / "sb_join_register.py").read_text(encoding="utf-8").lower()
     for word in ("2captcha", "anti-captcha", "anticaptcha", "capsolver", "capmonster", "deathbycaptcha", "solve_captcha", "solvecaptcha"):
         assert word not in source, word
+
+
+# ---- D-268 R1 fix cycle 2 (local fixture pages only; never a real site) ----
+PAY_PHRASES = [
+    # review r1c
+    "Cost: 50 dollars", "USD500", "CAD 20", "Tuition: 5000 rupees", "Pay 20 euros", "pr​ice 10 dollars", "Fees apply",
+    "Donation required: please contribute", "This session is chargeable", "Registration costs fifty dollars", "Admission: A$ 50",
+    "Please pay via UPI to 98xx", "Early bird 20 bucks", "CHF 100", "Free for members, others pay", "Payable at the venue", "Fee: 30",
+    # review r1d
+    "usd99", "USD99.00", "INR500", "INR 500", "Rs500 per seat", "rs.500", "100usd", "99 dollars", "five hundred rupees", "US$5",
+    "20 euro", "rupees 500", "cost: 49", "Pay with PayPal", "Rp 5000", "AUD 10", "registration ($10)", "¥1000",
+    "Contribution: 25", "Charged at checkout", "Payment on arrival", "500 yen",
+    # NFKC: full-width letters and digits, a soft hyphen inside a word
+    "ＵＳＤ９９", "tu­ition 100",
+    # chosen: fail closed, as with "no fee"
+    "no cost to attend",
+]
+
+
+@pytest.mark.parametrize("text", PAY_PHRASES)
+def test_cycle2_payment_wording_in_any_form_stops_before_any_click(text):
+    stopped(*attempt(page(f"<p>{text}</p>")), "payment")
+
+
+@pytest.mark.parametrize("extra", ['<img alt="Registration fee $50" src="x.png">', '<span aria-label="Price: fifty dollars"></span>',
+                                   '<span title="USD 20 per seat">i</span>'])
+def test_cycle2_payment_wording_in_alt_aria_label_or_title_stops(extra):
+    stopped(*attempt(page(extra)), "payment")
+
+
+def test_cycle2_payment_wording_appearing_after_fill_stops_before_the_click():
+    late = ("<script>document.getElementById('email').addEventListener('input', () => {"
+            " document.getElementById('page').insertAdjacentHTML('beforeend', '<p>Fee: $50</p>'); });</script>")
+    stopped(*attempt(page(script=late)), "payment")
+
+
+@pytest.mark.parametrize("extra,reason", [
+    ('<label for="job">Job title (required)</label><input id="job" name="job_title">', "unknown_field"),
+    ('<label for="job">* Job title</label><input id="job" name="job_title">', "unknown_field"),
+    ('<label for="job">Job title</label><span>*</span><input id="job" name="job_title">', "unknown_field"),
+    ('<input id="job" placeholder="Job title *">', "unknown_field"),
+    ('<div role="combobox" aria-required="true">Country</div>', "unknown_field"),
+    ('<div role="textbox" aria-required="true"></div>', "unknown_field"),
+    ('<div contenteditable="true">Job</div>', "unknown_field"),
+    ('<div role="checkbox" aria-required="true" aria-checked="false" tabindex="0">I agree to terms</div>', "required_consent"),
+    ('<label><input id="agree" type="checkbox" required style="display:none"><span>I agree to share my data</span></label>', "required_consent"),
+    ('<label><input id="agree" type="checkbox" required style="opacity:0"> I agree</label>', "required_consent"),
+    ('<label><input id="pre" type="checkbox" checked style="display:none"><span>Share my details with sponsors</span></label>', "unconfigured_consent"),
+])
+def test_cycle2_more_required_markers_and_hidden_consent_boxes_stop(extra, reason):
+    stopped(*attempt(page(extra)), reason)
+
+
+@pytest.mark.parametrize("widget", [
+    '<iframe src="https://www.google.com/recaptcha/api2/anchor?k=fixture&size=normal" data-rect="0,3000,300,80"></iframe>',
+    '<div class="g-recaptcha" data-sitekey="fixture" data-rect="0,3000,300,80"></div>',
+    '<div class="h-captcha" data-sitekey="fixture" data-rect="100,3000,300,80"></div>',
+    '<iframe src="https://assets.hcaptcha.com/fixture" data-rect="0,3000,300,80"></iframe>',
+])
+def test_cycle2_a_visible_captcha_below_the_fold_stops_before_the_click(widget):
+    stopped(*attempt(page().replace("</main>", widget + "</main>")), "captcha_challenge")
+
+
+def test_cycle2_any_shown_foreign_frame_anywhere_stops_unless_it_is_the_invisible_badge():
+    far = page().replace("</form>", '</form><iframe src="https://js.stripe.com/v3/fixture.html" data-rect="0,900,300,80"></iframe>')
+    stopped(*attempt(far), "unknown_frame")
+    late = ("<script>document.getElementById('email').addEventListener('input', () => { if (!document.querySelector('iframe'))"
+            " document.getElementById('page').insertAdjacentHTML('beforeend', '<iframe src=\"https://pay.example.org/x\"></iframe>'); });</script>")
+    stopped(*attempt(page(script=late)), "unknown_frame")
+    hidden = page().replace("</main>", '<iframe src="https://widgets.example.org/frame" style="display:none"></iframe></main>')
+    assert attempt(hidden)[0]["status"] == "submitted", "a frame that is not shown is not a stop"
+    own = page().replace("</main>", '<iframe src="https://us02web.zoom.us/static/frame"></iframe></main>')
+    assert attempt(own)[0]["status"] == "submitted", "a same-host frame outside the form is not foreign"
+    assert attempt(page().replace("</body>", BADGE + "</body>"))[0]["status"] == "submitted", "the invisible badge is allowed"

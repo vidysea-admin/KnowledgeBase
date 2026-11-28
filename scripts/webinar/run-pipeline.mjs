@@ -252,8 +252,9 @@ export async function runPipelineTick(deps, run = false, {watch = false, signal}
           if (typeof tags.testData !== 'boolean' || persisted.testData !== tags.testData || persisted.careerGuidance !== tags.careerGuidance)
             throw new Error('Capture staging tags were not durably preserved'); }
         await announceScheduled(deps.autojoin, item, tags, log); },
-      register: acquired => attendance && !registering ? undefined : serializeOperation(() => runWebinarRegistrations({state, tenantId, candidates,
+      register: (acquired, budget) => attendance && !registering ? undefined : serializeOperation(() => runWebinarRegistrations({state, tenantId, candidates,
         acquisition: {...acquired, state: state.source.reconciliation}, now, config: registering?.config ?? deps.registrationConfig, attendanceApproved: registering?.approved,
+        signal: budget?.signal, deadline: budget?.deadline,
         register: deps.registerWebinar, update, validate: validateWebinarRegistration, confirm: confirmWebinarRegistration, createUUID: randomUUID}))});};
     if (autonomous) await runAutonomousCycles({cycle, drain: () => pool.drain(), signal, wait: deps.schedulerWait, log,
       now: () => Date.parse(now())});

@@ -170,7 +170,7 @@ def register_form(sb, instructions, script_isolated=False, policy_check=None, cd
 FILL_CLICK_JS = r"""
 const i = arguments[0], action = arguments[1];
 const stop = reason => ({status:'action_required', reason, submissionDisposition:'not-attempted'});
-const low = v => String(v || '').replace(/\s+/g, ' ').trim().toLowerCase();
+const low = v => String(v || '').normalize('NFKC').replace(/[\u00ad\u180e\u200b-\u200f\u2060-\u2064\ufeff]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
 const shown = el => { for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
   if (n.hidden || n.getAttribute('aria-hidden') === 'true') return false;
   const s = getComputedStyle(n); if (s.display === 'none' || s.visibility === 'hidden') return false; }
@@ -178,9 +178,14 @@ const shown = el => { for (let n = el; n && n.nodeType === 1; n = n.parentElemen
 const box = el => { const r = el.getBoundingClientRect(); return {l: r.left, t: r.top, r: r.left + r.width, b: r.top + r.height}; };
 const meets = (a, b) => a.r > a.l && a.b > a.t && b.r > b.l && b.b > b.t && a.l < b.r && b.l < a.r && a.t < b.b && b.t < a.b;
 const seen = el => shown(el) && getComputedStyle(el).opacity !== '0' && meets(box(el), {l: 0, t: 0, r: innerWidth, b: innerHeight});
+const sized = el => { const b = box(el); return shown(el) && b.r > b.l && b.b > b.t; };
 const labelOf = el => low([...(el.labels || [])].map(l => l.textContent).join(' ') + ' ' + (el.getAttribute('aria-label') || '') + ' ' +
   (el.getAttribute('placeholder') || '') + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('autocomplete') || ''));
-const required = el => el.required || el.getAttribute('aria-required') === 'true' || [...(el.labels || [])].some(l => /\*\s*$/.test(l.textContent.trim()));
+const star = n => Boolean(n) && /^\s*\*\s*$/.test(n.textContent);
+const marked = t => /\*\s*$|^\s*\*|\(required\)/.test(low(t));
+const required = el => el.required || el.getAttribute('aria-required') === 'true' || ['', 'true', 'plaintext-only'].includes(el.getAttribute('contenteditable')) ||
+  [...(el.labels || [])].some(l => marked(l.textContent) || star(l.previousElementSibling) || star(l.nextElementSibling)) ||
+  marked(el.getAttribute('aria-label')) || /\*\s*$/.test(low(el.getAttribute('placeholder'))) || star(el.previousElementSibling) || star(el.nextElementSibling);
 const kind = el => {
   const t = low(el.type), ac = low(el.getAttribute('autocomplete')), l = labelOf(el);
   if (t === 'password') return 'password';
@@ -199,10 +204,17 @@ const PATHS = {zoom: /^\/(?:webinar|meeting)\/register\/[A-Za-z0-9_-]{1,128}\/?$
 const pathOk = () => Boolean(PATHS[i.form.provider]) && PATHS[i.form.provider].test(location.pathname);
 const CAPTCHA = /recaptcha|hcaptcha|turnstile|challenges\.cloudflare\.com|arkoselabs|funcaptcha|captcha/;
 const badge = el => el.closest('.grecaptcha-badge') !== null || (el.tagName === 'IFRAME' && /recaptcha/.test(el.src) && /[?&]size=invisible(?:&|$)/.test(el.src));
-const challenge = () => [...document.querySelectorAll('iframe')].some(el => CAPTCHA.test(low(el.src)) && !badge(el) && seen(el)) ||
-  [...document.querySelectorAll('.g-recaptcha,.h-captcha,.cf-turnstile,[data-sitekey]')].some(el => !badge(el) && el.getAttribute('data-size') !== 'invisible' && seen(el)) ||
+// D-268 cycle 2: a captcha widget counts wherever it is on the page (shown, with a box); only the reCAPTCHA bframe popup,
+// which an invisible captcha keeps parked offscreen until it opens, is judged by the viewport.
+const bframe = el => /recaptcha\/(?:api2|enterprise)\/bframe/.test(low(el.src));
+const challenge = () => [...document.querySelectorAll('iframe')].some(el => CAPTCHA.test(low(el.src)) && !badge(el) && (bframe(el) ? seen(el) : sized(el))) ||
+  [...document.querySelectorAll('.g-recaptcha,.h-captcha,.cf-turnstile,[data-sitekey]')].some(el => !badge(el) && el.getAttribute('data-size') !== 'invisible' && sized(el)) ||
   /captcha (?:check |verification |validation )?(?:failed|error|invalid|expired)|(?:failed|invalid|incorrect) captcha|please (?:complete|solve|verify) the (?:captcha|security check|challenge)|verify (?:that )?you(?:'re| are) (?:a )?human|are you a robot|unusual traffic/.test(text());
-const PAY = /(?:credit|debit) card|card number|payment (?:details|information|required)|pay now|proceed to pay|checkout|ticket price|registration fee|paid event|\bprice\b|\bfee\b|amount due|buy tickets?|purchase|(?:[$€£₹]|\b(?:rs|inr|usd|eur|gbp)\b\.?)\s?\d|\d\s?(?:[€£₹]|\b(?:inr|usd|eur|gbp)\b)/;
+// D-268 cycle 2: fail-closed money wording. Text is NFKC-normalised with zero-width characters removed (low), and covers
+// visible text plus alt, aria-label and title; currency codes count glued to digits on either side.
+const PAY = /(?:credit|debit) card|card number|pay now|proceed to pay|checkout|ticket price|registration fee|paid event|amount due|buy tickets?|purchase|\b(?:prices?|priced|pricing|fees?|costs?|costing|charge|charged|charges|chargeable|payable|payments?|paypal|pay|paid|tuition|donations?|donate|contribut\w*|upi|tickets?)\b|\b(?:dollars?|euros?|rupees?|yen|bucks)\b|[$€£₹¥₩₱฿]\s?\d|(?:^|[^a-z])(?:usd|inr|eur|gbp|cad|aud|nzd|chf|jpy|cny|sgd|hkd|aed|zar|myr|idr|rs|rp)\.?\s?\d|\d\s?(?:[$€£₹¥]|(?:usd|inr|eur|gbp|cad|aud|nzd|chf|jpy|cny|sgd|hkd|aed|zar|myr|idr|rs|rp)(?![a-z]))/;
+const payText = () => text() + ' ' + [...document.querySelectorAll('[alt],[aria-label],[title]')].filter(shown)
+  .map(el => low([el.getAttribute('alt'), el.getAttribute('aria-label'), el.getAttribute('title')].join(' '))).join(' ');
 const STRONG = /^(?:register(?: now)?|reserve (?:my |your )?(?:spot|seat)|complete registration|confirm registration|register for (?:this|the) (?:webinar|meeting|event))$/;
 const WEAK = /^(?:submit|sign up)$/;
 const gather = () => {
@@ -212,12 +224,20 @@ const gather = () => {
   if (/registration (?:is |has )?(?:closed|ended)|no longer accepting registrations?|registration is full|this (?:webinar|meeting|event) has (?:ended|expired)/.test(page)) return stop('closed');
   if ([...document.querySelectorAll('input[type=password]')].some(shown) || /(?:sign|log) ?in to (?:register|continue|join)|please (?:sign|log) ?in/.test(page)) return stop('login');
   if (challenge()) return stop('captcha_challenge');
-  if (document.querySelector('input[autocomplete^="cc-"]') || PAY.test(page)) return stop('payment');
+  if (document.querySelector('input[autocomplete^="cc-"]') || PAY.test(payText())) return stop('payment');
   const map = {};
+  // D-268 cycle 2: consent boxes count even when the input itself is hidden behind a styled label; custom widgets and
+  // contenteditable fields the bot cannot fill stop as unknown fields when required.
+  for (const el of document.querySelectorAll('input[type=checkbox]')) {
+    if (el.disabled) continue;
+    if (required(el)) return stop('required_consent'); if (el.checked) return stop('unconfigured_consent');
+  }
+  for (const el of document.querySelectorAll('[role=checkbox],[role=switch]')) if (shown(el) && required(el)) return stop('required_consent');
+  for (const el of document.querySelectorAll('[role=combobox],[role=textbox],[role=listbox],[role=radiogroup],[role=spinbutton],[contenteditable]'))
+    if (!['INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName) && shown(el) && required(el)) return stop('unknown_field');
   for (const el of document.querySelectorAll('input, select, textarea')) {
     const t = low(el.type);
-    if (['hidden', 'submit', 'button', 'reset', 'image'].includes(t) || el.disabled || !shown(el)) continue;
-    if (t === 'checkbox') { if (required(el)) return stop('required_consent'); if (el.checked) return stop('unconfigured_consent'); continue; }
+    if (['hidden', 'submit', 'button', 'reset', 'image', 'checkbox'].includes(t) || el.disabled || !shown(el)) continue;
     if (t === 'radio' || el.tagName !== 'INPUT') { if (required(el)) return stop('unknown_field'); continue; }
     const k = kind(el);
     if (k === 'password') return stop('login');
@@ -235,12 +255,12 @@ const gather = () => {
     const label = low(b.tagName === 'INPUT' ? b.value : b.textContent).replace(/[.!>→]+$/, '').trim();
     return STRONG.test(label) || (WEAK.test(label) && sameForm && form.contains(b)); });
   if (buttons.length !== 1) return stop('submit_mismatch');
-  const parts = [...Object.values(map), buttons[0]].map(box);
-  const zone = form ? box(form) : {l: Math.min(...parts.map(p => p.l)), t: Math.min(...parts.map(p => p.t)), r: Math.max(...parts.map(p => p.r)), b: Math.max(...parts.map(p => p.b))};
+  // D-268 cycle 2: any shown foreign frame anywhere on the page stops; only the invisible reCAPTCHA badge / size=invisible
+  // frames, and the bframe popup (judged by challenge() above), are allowed.
   for (const f of document.querySelectorAll('iframe')) {
-    if (badge(f)) continue;
+    if (badge(f) || bframe(f)) continue;
     let host = '?'; try { host = new URL(f.src || 'about:blank', location.href).hostname; } catch (e) { /* unparsable: foreign */ }
-    if ((form && form.contains(f)) || (host !== location.hostname && shown(f) && meets(box(f), zone))) return stop('unknown_frame');
+    if ((form && form.contains(f)) || (host !== location.hostname && shown(f))) return stop('unknown_frame');
   }
   return {map, button: buttons[0]};
 };

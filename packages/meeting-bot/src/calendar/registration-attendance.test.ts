@@ -6,7 +6,8 @@ import { resolve } from "node:path";
 import { reconcileWebinarSources } from "./calendar-client.js";
 import { confirmWebinarRegistration, validateWebinarRegistration, prepareWebinarSourceState } from "./state/schedule-state.js";
 import { reconcileWebinarRegistrationState } from "./auto-record-policy.js";
-import { runWebinarRegistrations, registrationResultReason, REGISTRATION_REASONS } from "./registration-workflow.js";
+import { runWebinarRegistrations, registrationResultReason, REGISTRATION_REASONS, REGISTRATION_IN_PROGRESS_REASONS } from "./registration-workflow.js";
+import { REGISTRATION_LIMITS, registrableDomain } from "./registration-limits.js";
 import { parseRegistrationIdentity, registrationProviderFor, providerMeetingId, providerMailDomain,
   createAttendanceRegistrationConfig } from "./registration-settings.js";
 import { describeRegistrationReason, REGISTRATION_SKIP_LABEL } from "./state/skip-describe.js";
@@ -106,7 +107,7 @@ test("provider confirmation in another thread binds only by authenticated provid
     {receivedAt: "2026-10-14T09:59:00.000Z"}, {status: "rejected"}, {registrationOnly: true}, {startTime: "2026-10-15T11:00:00.000Z"}, {messageId: "original"}])
     assert.equal(confirmWebinarRegistration(attempt, "fixture", [invite, {...confirmation, ...change} as AutoRecordCandidateInput], LATER), undefined, JSON.stringify(change));
   const twice = [invite, confirmation, {...confirmation, id: "zoom-mail-2", messageId: "zoom-message-2"}];
-  assert.equal(confirmWebinarRegistration(attempt, "fixture", twice, LATER), undefined, "two candidates stay awaiting confirmation");
+  assert.equal(confirmWebinarRegistration(attempt, "fixture", twice, LATER)?.confirmationMessageId, "zoom-message", "two agreeing provider mails bind the earliest (D-268 cycle 2)");
   const noId = {...attempt}; delete noId.webinarId;
   assert.equal(confirmWebinarRegistration(noId, "fixture", [invite, confirmation], LATER), undefined, "no recorded id never binds a foreign thread");
 });
@@ -262,4 +263,105 @@ test("the pre-submit configuration hash does not depend on the bot identity", as
   b.input.config = createAttendanceRegistrationConfig({identity: JSON.stringify({firstName: "Other", lastName: "Name", email: "other@example.org"}), runtime});
   await runWebinarRegistrations(b.input);
   assert.equal(row(a).registration.preSubmitEvidence.configurationHash, row(b).registration.preSubmitEvidence.configurationHash);
+});
+
+// ---- D-268 R1 fix cycle 2 ----
+test("only a same-occurrence provider reminder is absorbed; a later occurrence or a reschedule of the same webinar id stays a capture", async () => {
+  const f = fixture(); await runWebinarRegistrations(f.input);
+  const state = {...f.state, tenantId: "fixture", version: 1 as const};
+  const value = (checkedAt: string, sync: boolean) => ({version: 1 as const, tenantId: "fixture", scope: "available-connected-source-state" as const,
+    complete: true as const, mode: sync ? "sync" as const : "baseline" as const, checkedAt, syncToken: "fixture-sync",
+    ...(sync ? {requestedSyncToken: "fixture-sync"} : {}), sourceEvents: [], meetings: []});
+  const run = (candidates: AutoRecordCandidateInput[], at: string, sync: boolean) => reconcileWebinarRegistrationState({state, tenantId: "fixture", candidates,
+    now: () => at, checkedAt: at, createUUID: randomUUID, validate: validateWebinarRegistration, confirm: confirmWebinarRegistration,
+    value: value(at, sync), prepare: prepareWebinarSourceState, persistSync: () => undefined});
+  await run([invite, confirmation], LATER, false);
+  const mail = (id: string, startTime: string, endTime: string) => ({...confirmation, id, messageId: `${id}-message`, threadId: `${id}-thread`,
+    startTime, endTime, receivedAt: "2026-10-14T10:40:00.000Z"}) as AutoRecordCandidateInput;
+  const next = mail("zoom-next", "2026-10-21T11:00:00.000Z", "2026-10-21T12:00:00.000Z");
+  const moved = mail("zoom-moved", "2026-10-14T15:00:00.000Z", "2026-10-14T16:00:00.000Z");
+  const same = mail("zoom-same", invite.startTime!, invite.endTime!);
+  const prepared = await run([invite, confirmation, next, moved, same], "2026-10-14T10:45:00.000Z", true);
+  assert.equal(prepared.candidates.some(c => c.id === next.id), true, "next occurrence (+7 d) is its own capture");
+  assert.equal(prepared.candidates.some(c => c.id === moved.id), true, "a reschedule (+4 h) is its own capture");
+  assert.equal(prepared.candidates.some(c => c.id === same.id), false, "the same-occurrence reminder is still absorbed");
+  assert.equal(prepared.candidates.filter(c => c.id === invite.id)[0]?.meetingUrl, confirmation.meetingUrl);
+});
+
+test("confirmation and reminder in one tick bind to the earliest when they agree, and refuse when they disagree", async () => {
+  const f = fixture(); await runWebinarRegistrations(f.input); const attempt = row(f).registration;
+  const reminder = {...confirmation, id: "zoom-reminder", messageId: "zoom-reminder-message", threadId: "zoom-reminder-thread",
+    receivedAt: "2026-10-14T10:25:00.000Z"} as AutoRecordCandidateInput;
+  const at = "2026-10-14T10:30:00.000Z";
+  assert.equal(confirmWebinarRegistration(attempt, "fixture", [invite, reminder, confirmation], at)?.confirmationMessageId, "zoom-message");
+  assert.equal(confirmWebinarRegistration(attempt, "fixture", [invite, confirmation, reminder], at)?.confirmationMessageId, "zoom-message");
+  for (const change of [{meetingUrl: "https://us02web.zoom.us/w/81234567890?tk=other-token"}, {startTime: "2026-10-14T12:00:00.000Z"}])
+    assert.equal(confirmWebinarRegistration(attempt, "fixture", [invite, confirmation, {...reminder, ...change} as AutoRecordCandidateInput], at), undefined, JSON.stringify(change));
+});
+
+test("a capped candidate whose start is within 30 min, or has passed, ends as registration-capped-missed and never registers", async () => {
+  const tight = {perTick: 2, perSenderDomainPerDay: 10, perProviderPerDay: 10}, open = {perTick: 10, perSenderDomainPerDay: 10, perProviderPerDay: 10};
+  const soon = many([nth(1), nth(2), nth(3, {startTime: "2026-10-14T10:29:00.000Z", endTime: "2026-10-14T11:30:00.000Z"})]);
+  await runWebinarRegistrations({...soon.input, limits: tight});
+  assert.equal(soon.calls.length, 2);
+  assert.equal(Object.values(soon.state.operations).find(r => !r.registration)?.registrationReason, "registration-capped-missed");
+  const later = many([nth(1), nth(2), nth(3)]);
+  await runWebinarRegistrations({...later.input, limits: tight});
+  const waiting = () => Object.values(later.state.operations).find(r => !r.registration)?.registrationReason;
+  assert.equal(waiting(), "registration-capped");
+  await runWebinarRegistrations({...later.input, now: () => "2026-10-14T10:31:00.000Z", limits: open});
+  assert.equal(waiting(), "registration-capped-missed", "start within 30 min: final, even though the cap has room again");
+  await runWebinarRegistrations({...later.input, now: () => "2026-10-14T10:40:00.000Z", limits: open});
+  assert.equal(later.calls.length, 2, "a missed row never registers");
+  assert.equal(describeRegistrationReason("registration-capped-missed"), "registration-capped-missed — not registered: daily registration limit reached");
+  assert.ok(!(REGISTRATION_IN_PROGRESS_REASONS as readonly string[]).includes("registration-capped-missed"));
+});
+
+test("stops before submit do not use the provider or domain caps, but count toward 6 browser launches a day", async () => {
+  const stop = {status: "action_required", reason: "phone", submissionDisposition: "not-attempted"};
+  const limits = {perTick: 10, perSenderDomainPerDay: 2, perProviderPerDay: 2};
+  const three = many([1, 2, 3].map(n => nth(n, {senderEmail: "host@same.example", senderDomain: "same.example"})));
+  three.input.register = async (i: unknown) => {three.calls.push(i); return stop;};
+  await runWebinarRegistrations({...three.input, limits});
+  assert.equal(three.calls.length, 3, "not-attempted stops leave the provider and domain caps alone");
+  const eight = many(Array.from({length: 8}, (_, n) => nth(n)));
+  eight.input.register = async (i: unknown) => {eight.calls.push(i); return stop;};
+  await runWebinarRegistrations({...eight.input, limits});
+  assert.equal(eight.calls.length, 6, "6 browser launches per day in total");
+  assert.equal(REGISTRATION_LIMITS.launchesPerDay, 6);
+});
+
+test("the sender-domain cap uses the registrable domain", async () => {
+  assert.equal(registrableDomain("h@s1.same.example"), "same.example");
+  assert.equal(registrableDomain("h@a.b.example.co.uk"), "example.co.uk");
+  assert.equal(registrableDomain("h@mail.example.co.in"), "example.co.in");
+  assert.equal(registrableDomain("h@news.example.com.au"), "example.com.au");
+  assert.equal(registrableDomain("h@Example.ORG"), "example.org");
+  assert.equal(registrableDomain("not-an-email"), undefined);
+  const subs = many([1, 2, 3].map(n => nth(n, {senderEmail: `host@s${n}.same.example`, senderDomain: `s${n}.same.example`})));
+  await runWebinarRegistrations({...subs.input, limits: wide});
+  assert.equal(subs.calls.length, 2, "subdomains of one sender share the domain cap");
+  const uk = many([1, 2, 3].map(n => nth(n, {senderEmail: `host@org${n}.co.uk`, senderDomain: `org${n}.co.uk`})));
+  await runWebinarRegistrations({...uk.input, limits: wide});
+  assert.equal(uk.calls.length, 3, "different organisations under co.uk are different domains");
+});
+
+test("identity stops tell the operator to fix the registration identity, then clear the row", () => {
+  for (const reason of ["invalid-profile-values", "missing-required-data"])
+    assert.match(describeRegistrationReason(reason)!, /fix the registration identity, then clear this row to retry$/, reason);
+});
+
+test("the per-tick browser budget and an aborted cycle stop new launches; started work is kept and retried next tick", async () => {
+  const five = many(Array.from({length: 5}, (_, n) => nth(n)));
+  let clock = Date.parse(NOW);
+  five.input.now = () => new Date(clock).toISOString();
+  five.input.register = async (i: unknown) => {five.calls.push(i); clock += 100000; return {status: "submitted", reason: "awaiting_confirmation", webinarId: "81234567890"};};
+  await runWebinarRegistrations({...five.input, limits: {perTick: 10, perSenderDomainPerDay: 10, perProviderPerDay: 10}, deadline: Date.parse(NOW) + 180000});
+  assert.equal(five.calls.length, 2, "launches at t+0 and t+100 s; none at t+200 s");
+  assert.equal(Object.values(five.state.operations).filter(r => r.registration).length, 2);
+  assert.ok(Object.values(five.state.operations).every(r => r.registration || r.registrationReason === undefined), "untouched rows retry next tick");
+  const stop = new AbortController(); stop.abort();
+  const aborted = many([nth(1)]);
+  await runWebinarRegistrations({...aborted.input, signal: stop.signal});
+  assert.equal(aborted.calls.length, 0);
 });

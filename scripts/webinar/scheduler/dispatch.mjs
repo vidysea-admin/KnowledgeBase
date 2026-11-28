@@ -38,9 +38,12 @@ function interruptionOutcome(c, row, locate, indexed) {
     !/^admission_denied(?![A-Za-z0-9_])/.test(String(row.reason ?? '')) && !locate() ? 'rejoining' : undefined;
 }
 
+/** D-268 cycle 2: registrations launch no new browser once this much of the tick is used. */
+export const REGISTRATION_TICK_BUDGET_MS = 180000;
+
 export async function runSchedulerCycle(c) {
-  const {state, pool, now, update, select, complete, finishOperation, execute, root, env, work, deps} = c;
-  const stopped = () => c.signal?.aborted === true;
+  const {pool, deps} = c, stopped = () => c.signal?.aborted === true;
+  const tickStart = Date.parse(c.now());
   if (stopped()) return;
   if (pool && await deps.refreshSchedulerPolicy() !== true) return;
   if (stopped()) return;
@@ -50,7 +53,34 @@ export async function runSchedulerCycle(c) {
   if (stopped()) return;
   // D-268: the registration pass (it may open browsers) runs alongside join selection and dispatch, never ahead of them;
   // it is awaited before the refusal rows below, so a row it owns is never first written as a bare needs-registration.
-  const registering = Promise.resolve().then(() => c.register(acquired)).then(() => undefined, error => ({error}));
+  // Cycle 2: every exit awaits it (a thrown cycle aborts it first), so no registration write runs after the lock is released;
+  // it launches no new browser once REGISTRATION_TICK_BUDGET_MS of the tick is used.
+  const local = new AbortController(), abort = () => local.abort();
+  if (c.signal) c.signal.addEventListener('abort', abort, {once: true});
+  const registering = Promise.resolve().then(() => c.register(acquired, {signal: local.signal, deadline: tickStart + REGISTRATION_TICK_BUDGET_MS}))
+    .then(() => undefined, error => ({error}));
+  const settle = async () => { const result = await registering; c.signal?.removeEventListener('abort', abort); return result; };
+  let selection;
+  try { selection = await dispatchJoins(c, stopped); }
+  catch (error) { abort(); await settle(); throw error; }
+  const registered = await settle();
+  if (registered) throw registered.error;
+  if (!selection || stopped()) return;
+  const {state, select} = c;
+  for (const skipped of [...selection.skipped, ...select().skipped]) {
+    if (['cancelled', 'past'].includes(skipped.reason) && state.operations[skipped.sessionKey]?.status === 'queued')
+      c.update(skipped.sessionKey, {status: 'action_required', reason: skipped.reason === 'past' ? 'missed-coverage' : 'cancelled'});
+    if (REFUSAL_REASONS.includes(skipped.reason)) {
+      if (c.validId(skipped.sessionKey) && (!state.operations[skipped.sessionKey] || state.operations[skipped.sessionKey].status === 'queued'))
+        c.update(skipped.sessionKey, {status: 'action_required', reason: skipped.reason, title: skipped.title});
+      else c.log(`Skipped: ${skipped.reason}`);
+    }
+  }
+}
+
+/** Join selection, recovery and dispatch; resolves to the selection, or undefined when the cycle stopped early. */
+async function dispatchJoins(c, stopped) {
+  const {state, pool, now, update, select, complete, finishOperation, execute, root, env, work, deps} = c;
   let selection = select();
   // Also call on empty selections: rule degradation/recovery must remain visible.
   if (deps.applyJoinRules) selection = await deps.applyJoinRules(selection, {readOnly: false, now: now(), selectWithRules: select, remote: Boolean(deps.calendarAttendance)});
@@ -201,16 +231,5 @@ export async function runSchedulerCycle(c) {
     update(id, {status: 'queued', reason: undefined, title: item.title, startTime: item.startTime, endTime: item.endTime, ...topic});
     if (pool) pool.start(id, slot, capture); else await capture();
   }
-  const registered = await registering;
-  if (registered) throw registered.error;
-  if (stopped()) return;
-  for (const skipped of [...selection.skipped, ...select().skipped]) {
-    if (['cancelled', 'past'].includes(skipped.reason) && state.operations[skipped.sessionKey]?.status === 'queued')
-      update(skipped.sessionKey, {status: 'action_required', reason: skipped.reason === 'past' ? 'missed-coverage' : 'cancelled'});
-    if (REFUSAL_REASONS.includes(skipped.reason)) {
-      if (c.validId(skipped.sessionKey) && (!state.operations[skipped.sessionKey] || state.operations[skipped.sessionKey].status === 'queued'))
-        update(skipped.sessionKey, {status: 'action_required', reason: skipped.reason, title: skipped.title});
-      else c.log(`Skipped: ${skipped.reason}`);
-    }
-  }
+  return selection;
 }

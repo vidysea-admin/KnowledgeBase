@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createCapturePool} from './service.mjs';
-import {runSchedulerCycle} from './dispatch.mjs';
+import {runSchedulerCycle, REGISTRATION_TICK_BUDGET_MS} from './dispatch.mjs';
 
 test('shutdown during acquisition, registration, rules, preparation or ownership recheck admits no new capture', async () => {
   for (const phase of ['refresh', 'register', 'rules', 'launch-rules', 'prepare', 'ownership-final']) {
@@ -122,4 +122,38 @@ test('D-268: a slow registration pass never delays join selection or a capture l
   failing.c.register = async () => {throw new Error('registration pass failed');};
   await assert.rejects(runSchedulerCycle(failing.c), /registration pass failed/);
   assert.equal(failing.counts.launches, 1, 'a failed registration pass still surfaces, after the join went ahead');
+});
+
+test('D-268 cycle 2: every exit of the cycle awaits the registration pass, so no registration write runs after the lock is released', async () => {
+  const cases = {
+    'stop during rules': h => {const stop = new AbortController(); h.c.signal = stop.signal; h.c.deps.applyJoinRules = async s => {stop.abort(); return s;};},
+    'stop during dispatch': h => {const stop = new AbortController(); h.c.signal = stop.signal; h.c.priority = () => {stop.abort(); return 1;};},
+    'stop during recovery': h => {const stop = new AbortController(); h.c.signal = stop.signal; h.c.select = () => {stop.abort(); return {toSchedule: [], skipped: []};};
+      h.state.operations['session-b'] = {status: 'failed', tenantId: 't'};},
+    'rules throw': h => {h.c.deps.applyJoinRules = async () => {throw new Error('rules failed');};},
+  };
+  for (const [name, arrange] of Object.entries(cases)) {
+    const h = prelaunchHarness({failure: new Error('unused'), failures: 0}), order = [];
+    let seen;
+    h.c.register = async (_acquired, budget) => {seen = budget; await new Promise(resolve => setTimeout(resolve, 30));
+      order.push(budget?.signal?.aborted ? 'register-aborted' : 'register-done');};
+    arrange(h);
+    await runSchedulerCycle(h.c).catch(error => order.push(`threw:${error.message}`));
+    order.push('returned');
+    assert.ok(order.indexOf('returned') > Math.max(order.indexOf('register-done'), order.indexOf('register-aborted')), `${name}: ${order.join(' > ')}`);
+    assert.ok(order.includes('register-done') || order.includes('register-aborted'), name);
+    if (name === 'rules throw') {
+      assert.ok(order.includes('threw:rules failed'), 'the original error still surfaces');
+      assert.ok(seen.signal.aborted, 'a thrown cycle aborts the registration pass before awaiting it');
+    }
+  }
+});
+
+test('D-268 cycle 2: the registration pass gets a 180 s per-tick browser budget and the cycle signal', async () => {
+  const h = prelaunchHarness({failure: new Error('unused'), failures: 0});
+  let seen; h.c.register = async (_acquired, budget) => {seen = budget;};
+  await runSchedulerCycle(h.c);
+  assert.equal(seen.deadline, Date.parse('2026-09-30T12:01:00Z') + 180000);
+  assert.equal(REGISTRATION_TICK_BUDGET_MS, 180000);
+  assert.equal(typeof seen.signal?.aborted, 'boolean');
 });

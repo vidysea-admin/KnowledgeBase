@@ -394,3 +394,14 @@ test('D-268: a registration-owned row raises no alert; a registration stop names
     assert.doesNotMatch(canonicalOperationAlert('session-a', reg(reason, 'action_required')).detail, /https?:|zoom\.us|@|WN_/, reason);
   assert.equal(canonicalOperationAlert('session-a', reg('private-secret')).detail, 'Coverage: needs-registration.', 'unknown values never reach the mail');
 });
+
+test('D-268 cycle 2: a capped row that missed its start alerts with constant text; an identity stop says how to retry', () => {
+  const reg = registrationReason => ({...row('action_required'), reason: 'needs-registration', registrationReason});
+  assert.equal(canonicalOperationAlert('session-a', reg('registration-capped')), undefined, 'still waiting for the cap');
+  const missed = canonicalOperationAlert('session-a', reg('registration-capped-missed'));
+  assert.equal(missed.kind, 'capture-failed');
+  assert.equal(missed.detail, 'Registration stopped: registration-capped-missed — not registered: daily registration limit reached.');
+  assert.equal(canonicalOperationAlert('session-b', {...reg('registration-capped-missed'), title: 'Other'}).detail, missed.detail, 'constant text');
+  for (const reason of ['invalid-profile-values', 'missing-required-data'])
+    assert.match(canonicalOperationAlert('session-a', reg(reason)).detail, /fix the registration identity, then clear this row to retry\.$/, reason);
+});

@@ -164,10 +164,16 @@ export function confirmWebinarRegistration(attempt: WebinarRegistrationAttempt, 
     row.startTime === attempt.startTime && row.endTime === attempt.endTime && isDirectWebinarJoin(row.meetingUrl, row.startTime));
   // D-266 R1: a provider confirmation (Zoom/Zoho) comes in a new thread from the provider. It binds only when the sender is
   // authenticated on the provider's own domain and its direct join link carries the webinar id recorded at registration.
+  const provided: AutoRecordCandidateInput[] = [];
   if (attempt.provider && attempt.webinarId) for (const row of candidates) if (!matches.includes(row) && fresh(row) &&
     row.senderAuthenticated === true && providerMailDomain(attempt.provider, row.senderEmail) && isDirectWebinarJoin(row.meetingUrl, attempt.startTime) &&
     providerMeetingId(attempt.provider, row.meetingUrl) === attempt.webinarId &&
-    providerStartMatches(row.startTime, attempt.startTime)) matches.push(row);
+    providerStartMatches(row.startTime, attempt.startTime)) provided.push(row);
+  // D-268 cycle 2: a confirmation and a reminder in one tick bind the earliest received, only when every provider mail agrees
+  // on the start and the join link (the webinar id already agrees); any disagreement, or a same-thread match as well, refuses.
+  if (provided.length > 1 && !matches.length && provided.every(row => row.startTime === provided[0]!.startTime && row.meetingUrl === provided[0]!.meetingUrl))
+    matches.push([...provided].sort((a, b) => Date.parse(a.receivedAt!) - Date.parse(b.receivedAt!) || (a.messageId! < b.messageId! ? -1 : 1))[0]!);
+  else matches.push(...provided);
   if (matches.length !== 1) return undefined;
   const confirmed: WebinarRegistrationAttempt = {...attempt, phase: "confirmed", confirmationMessageId: matches[0]!.messageId,
     confirmedAt: checkedAt, meetingUrl: matches[0]!.meetingUrl};
