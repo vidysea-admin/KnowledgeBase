@@ -159,3 +159,199 @@ def register_form(sb, instructions, script_isolated=False, policy_check=None, cd
         return result
     except Exception:
         return {"status": "uncertain", "reason": "browser_failure"}
+
+
+# D-266 R1: fill-and-click for script-driven provider pages (Zoom, Zoho). The page keeps its own scripts (they submit the
+# form), so the guard is what this script refuses to touch: it fills only first/last/full name, email, confirm email and
+# organisation, and stops BEFORE any click on a captcha, payment/card text, sign-in wall, required phone, consent checkbox,
+# closed registration or any other visible required field. The first stop wins; nothing is submitted after a stop.
+FILL_CLICK_JS = r"""
+const i = arguments[0], action = arguments[1];
+const stop = reason => ({status:'action_required', reason, submissionDisposition:'not-attempted'});
+const low = v => String(v || '').replace(/\s+/g, ' ').trim().toLowerCase();
+const shown = el => { for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+  if (n.hidden || n.getAttribute('aria-hidden') === 'true') return false;
+  const s = getComputedStyle(n); if (s.display === 'none' || s.visibility === 'hidden') return false; }
+  return el.getClientRects().length > 0; };
+const labelOf = el => low([...(el.labels || [])].map(l => l.textContent).join(' ') + ' ' + (el.getAttribute('aria-label') || '') + ' ' +
+  (el.getAttribute('placeholder') || '') + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('autocomplete') || ''));
+const required = el => el.required || el.getAttribute('aria-required') === 'true' || [...(el.labels || [])].some(l => /\*\s*$/.test(l.textContent.trim()));
+const kind = el => {
+  const t = low(el.type), ac = low(el.getAttribute('autocomplete')), l = labelOf(el);
+  if (t === 'password') return 'password';
+  if (/^cc-/.test(ac) || /card ?number|credit card|debit card|\bcvv\b|\bcvc\b|expiry|expiration/.test(l)) return 'payment';
+  if (t === 'tel' || /^tel/.test(ac) || /phone|mobile|\btel\b|whatsapp/.test(l)) return 'phone';
+  if (t === 'email' || ac === 'email' || /e-?mail/.test(l)) return /confirm|re-?enter|repeat|verify|again/.test(l) ? 'confirmEmail' : 'email';
+  if (ac === 'given-name' || /first[ _-]?name|given[ _-]?name|\bfname\b/.test(l)) return 'firstName';
+  if (ac === 'family-name' || /last[ _-]?name|surname|family[ _-]?name|\blname\b/.test(l)) return 'lastName';
+  if (ac === 'organization' || /organi[sz]ation|company|institution|employer|school|college|university/.test(l)) return 'organization';
+  if (ac === 'name' || /full[ _-]?name|your name|\bname\b/.test(l)) return 'fullName';
+  return 'other';
+};
+const text = () => low(document.body ? document.body.innerText || document.body.textContent : '');
+const hostOk = () => i.allowedHosts.includes(location.hostname) && (location.protocol === 'https:' || (i.localFixture === true && location.protocol === 'http:'));
+const captcha = () => document.querySelectorAll('iframe[src*="recaptcha"],iframe[src*="hcaptcha"],iframe[src*="turnstile"],iframe[src*="challenges.cloudflare.com"],iframe[src*="captcha"],[data-sitekey],.g-recaptcha,.h-captcha,.cf-turnstile').length > 0;
+const SUBMIT = /^(?:register(?: now)?|submit|sign up|reserve (?:my |your )?(?:spot|seat)|complete registration|confirm registration|register for (?:this|the) (?:webinar|meeting|event))$/;
+const gather = () => {
+  if (!hostOk()) return stop('redirect_host');
+  const page = text();
+  if (/registration (?:is |has )?(?:closed|ended)|no longer accepting registrations?|registration is full|this (?:webinar|meeting|event) has (?:ended|expired)/.test(page)) return stop('closed');
+  if ([...document.querySelectorAll('input[type=password]')].some(shown) || /(?:sign|log) ?in to (?:register|continue|join)|please (?:sign|log) ?in/.test(page)) return stop('login');
+  if (captcha()) return stop('captcha');
+  if (document.querySelector('input[autocomplete^="cc-"]') || /(?:credit|debit) card|card number|payment (?:details|information|required)|pay now|proceed to pay|checkout|ticket price|registration fee/.test(page)) return stop('payment');
+  const map = {};
+  for (const el of document.querySelectorAll('input, select, textarea')) {
+    const t = low(el.type);
+    if (['hidden', 'submit', 'button', 'reset', 'image'].includes(t) || el.disabled || !shown(el)) continue;
+    if (t === 'checkbox') { if (required(el)) return stop('required_consent'); if (el.checked) return stop('unconfigured_consent'); continue; }
+    if (t === 'radio' || el.tagName !== 'INPUT') { if (required(el)) return stop('unknown_field'); continue; }
+    const k = kind(el);
+    if (k === 'password') return stop('login');
+    if (k === 'payment') return stop('payment');
+    if (k === 'phone') { if (required(el)) return stop('phone'); continue; }
+    if (k === 'other') { if (required(el)) return stop('unknown_field'); continue; }
+    if (k === 'organization' && !i.operator.organization) { if (required(el)) return stop('field_mismatch'); continue; }
+    if (map[k] || el.readOnly) return stop('form_mismatch');
+    map[k] = el;
+  }
+  if (!map.email || !(map.fullName || (map.firstName && map.lastName)) || (map.fullName && (map.firstName || map.lastName))) return stop('form_mismatch');
+  const buttons = [...document.querySelectorAll('button, input[type=submit], [role=button]')].filter(b => shown(b) && !b.disabled &&
+    SUBMIT.test(low(b.tagName === 'INPUT' ? b.value : b.textContent).replace(/[.!>→]+$/, '').trim()));
+  if (buttons.length !== 1) return stop('submit_mismatch');
+  return {map, button: buttons[0]};
+};
+const value = k => k === 'fullName' ? i.operator.firstName + ' ' + i.operator.lastName : k === 'confirmEmail' ? i.operator.email : i.operator[k];
+if (action === 'inspect') { const g = gather(); return g.map ? {status:'ready', fields:Object.keys(g.map).sort()} : g; }
+if (action === 'fill') {
+  const g = gather(); if (!g.map) return g;
+  for (const [k, el] of Object.entries(g.map)) {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, value(k));
+    for (const name of ['input', 'change', 'blur']) el.dispatchEvent(new Event(name, {bubbles:true}));
+  }
+  const again = gather(); if (!again.map) return again;
+  if (Object.keys(again.map).sort().join() !== Object.keys(g.map).sort().join() || again.button !== g.button ||
+    Object.entries(again.map).some(([k, el]) => el !== g.map[k] || el.value !== value(k))) return stop('changed_after_validation');
+  again.button.click();
+  return {status:'clicked'};
+}
+if (!hostOk()) return {state:'redirect_host'};
+if (captcha()) return {state:'captcha'};
+const page = text();
+if (/thank you for registering|you(?:'|’)re registered|you are registered|you have (?:been |successfully )?registered|registration (?:is )?(?:confirmed|successful|complete)|successfully registered|pending (?:host )?approval|awaiting (?:host )?approval/.test(page)) {
+  const ids = new Set();
+  for (const m of page.matchAll(/(?:webinar|meeting) id\s*[:#]?\s*(\d[\d ]{7,14}\d)/g)) ids.add(m[1].replace(/ /g, ''));
+  for (const a of document.querySelectorAll('a[href]')) { const m = /^https:\/\/(?:[a-z0-9-]+\.)?zoom\.us\/[jw]\/(\d{9,12})(?:[/?#]|$)/.exec(a.href); if (m) ids.add(m[1]); }
+  return {state:'success', webinarId: ids.size === 1 ? [...ids][0] : undefined};
+}
+return {state:'waiting'};
+"""
+
+
+def check_fill_instructions(instructions):
+    """Bounded settings-only instructions; returns a refusal code or None."""
+    import re
+    from urllib.parse import urlsplit
+    try:
+        url, hosts, operator, form = (instructions.get(k) for k in ("url", "allowedHosts", "operator", "form"))
+        parsed = urlsplit(url)
+        local = instructions.get("localFixture") is True and parsed.hostname in ("127.0.0.1", "localhost")
+        ok_url = (parsed.scheme == "https" or (local and parsed.scheme == "http")) and not (parsed.username or parsed.password or parsed.fragment)
+        ok_form = form == {"mode": "fill-and-click", "provider": form.get("provider")} and form.get("provider") in ("zoom", "zoho")
+        ok_operator = (isinstance(operator, dict) and {"firstName", "lastName", "email"} <= set(operator) <= {"firstName", "lastName", "email", "organization"}
+                       and all(isinstance(v, str) and v.strip() and len(v) <= 256 and all(ord(c) >= 32 and ord(c) != 127 for c in v) for v in operator.values())
+                       and re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", operator["email"]))
+        ok_hosts = isinstance(hosts, list) and hosts == [parsed.hostname]
+    except (AttributeError, TypeError, ValueError, KeyError):
+        return "request_policy_refused"
+    return None if ok_url and ok_form and ok_operator and ok_hosts else "request_policy_refused"
+
+
+def fill_and_click(sb, instructions, sleep=None, polls=30):
+    """One attempt. A positive result means 'awaiting the confirmation mail', never registration proof."""
+    import time
+    from urllib.parse import parse_qs, urlsplit
+    sleep = sleep or time.sleep
+    refused = check_fill_instructions(instructions)
+    if refused:
+        return {"status": "action_required", "reason": refused, "submissionDisposition": "not-attempted"}
+    driver = getattr(sb, "driver", sb)
+    try:
+        for action in ("inspect", "fill"):
+            result = driver.execute_script(FILL_CLICK_JS, instructions, action)
+            if not isinstance(result, dict):
+                return {"status": "uncertain", "reason": "browser_failure"}
+            if result.get("status") == "action_required":
+                return {"status": "action_required", "reason": str(result.get("reason")), "submissionDisposition": "not-attempted"}
+        if result.get("status") != "clicked":
+            return {"status": "uncertain", "reason": "browser_failure"}
+        for _ in range(polls):
+            sleep(1)
+            try:
+                state = driver.execute_script(FILL_CLICK_JS, instructions, "result")
+            except Exception:  # navigation in progress: read again
+                continue
+            name = state.get("state") if isinstance(state, dict) else None
+            if name == "success":
+                webinar_id = state.get("webinarId")
+                if instructions["form"]["provider"] == "zoho":
+                    webinar_id = (parse_qs(urlsplit(instructions["url"]).query).get("sessionId") or [None])[0]
+                out = {"status": "submitted", "reason": "awaiting_confirmation"}
+                if isinstance(webinar_id, str) and webinar_id.isdigit() and 6 <= len(webinar_id) <= 20:
+                    out["webinarId"] = webinar_id
+                return out
+            if name in ("redirect_host", "captcha"):
+                return {"status": "uncertain", "reason": name}
+        return {"status": "uncertain", "reason": "submission_not_confirmed"}
+    except Exception:
+        return {"status": "uncertain", "reason": "browser_failure"}
+
+
+def main(argv=None):
+    """`sb_join_register.py --fill-and-click-stdin --profile DIR [--browser-executable X]`: own browser session, page scripts on."""
+    import argparse
+    import json
+    import os
+    import sys
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--fill-and-click-stdin", action="store_true", required=True)
+    ap.add_argument("--profile", required=True)
+    ap.add_argument("--browser-executable", default=None)
+    a = ap.parse_args(argv)
+    raw = sys.stdin.read(16385)
+    if len(raw) > 16384:
+        raise RuntimeError("Registration instructions refused")
+    instructions = json.loads(raw)
+    import sb_join  # same profile ownership, pinned driver and event output as the join path
+    if check_fill_instructions(instructions) or not os.path.isabs(a.profile):
+        sb_join.emit("registration-result", status="action_required", reason="request_policy_refused", submissionDisposition="not-attempted")
+        return
+    profile_directory = sb_join.existing_profile_directory(a.profile, None)
+    sb_join.validate_uc_profile_support(profile_directory)
+    driver_version = sb_join.managed_driver(a, sb_join.emit)
+    if os.name != "nt":
+        os.makedirs(a.profile, exist_ok=True)
+    extra = {"profile_directory": profile_directory} if profile_directory is not None else {}
+    ownership = sb_join.kill_orphans(a.profile, launch=os.name == "nt", expected_exe=a.browser_executable, **extra)
+    args = "--deny-permission-prompts,--start-maximized"
+    if os.environ.get("LKB_CHROME_NO_SANDBOX") == "1":
+        args += ",--no-sandbox"
+    if profile_directory is not None:
+        args += ",--profile-directory=" + profile_directory
+    with sb_join.selected_uc_profile(profile_directory), sb_join.SB(uc=True, headed=True, user_data_dir=a.profile, chromium_arg=args,
+            binary_location=a.browser_executable, driver_version=driver_version.split(".")[0] if driver_version else None) as sb:
+        if ownership:
+            ownership["verify"](getattr(sb.driver, "browser_pid", None))
+        sb.driver.set_page_load_timeout(30)
+        sb.driver.set_script_timeout(10)
+        sb.driver.get(instructions["url"])
+        sb_join.emit("registration-result", **fill_and_click(sb, instructions))
+
+
+if __name__ == "__main__":
+    import json as _json
+    import sys as _sys
+    try:
+        main()
+    except Exception:
+        print(_json.dumps({"event": "fatal", "error": "Registration browser failed"}), flush=True)
+        _sys.exit(1)

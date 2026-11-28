@@ -19,7 +19,7 @@ const {validateIndexProof} = await import('../../packages/meeting-bot/src/captur
 const {loadTrustedSenderConfig, activeWebinarStopReason, runWebinarRegistrations, reconcileWebinarRegistrationState, projectWebinarSelection} = await import('../../packages/meeting-bot/src/calendar/auto-record-policy.ts');
 const {createOperationNotifications} = await import('../../packages/meeting-bot/src/capture/notify/telegram-channel.ts');
 const {readWebinarOperationState, writeWebinarOperationState, prepareWebinarSourceState, webinarCompletionState, validateWebinarRegistration, confirmWebinarRegistration} = await import('../../packages/meeting-bot/src/calendar/state/schedule-state.ts');
-const {createPipelineDeps, safeText, captureWait} = await import('./run-pipeline-deps.mjs');
+const {createPipelineDeps, safeText, captureWait, attendanceRegistration} = await import('./run-pipeline-deps.mjs');
 const {graphEnabled, runSessionGraph, runFreshSessionGraph} = await import('./graph/graph-finalize.mjs'); // T-050: flag only
 const {SKIP_REASON_MEANING} = await import('../../packages/meeting-bot/src/calendar/state/skip-describe.ts');
 const {REGISTRATION_REASONS} = await import('../../packages/meeting-bot/src/calendar/registration-workflow.ts');
@@ -67,7 +67,7 @@ export async function runPipelineTick(deps, run = false, {watch = false, signal}
     throw new Error('Automatic scheduler requires enforced tenant-bound join rules and actual owned capture-slot readiness');
   if (autonomous && (!deps.autojoin?.topic || ['discovery', 'webinarAutoJoin', 'careerPriority', 'testDataRouting']
     .some(flag => deps.autojoin.cfg[flag] !== true))) throw new Error('Automatic scheduler requires enabled discovery, joining, career priority and staging controls');
-  const attendance = deps.calendarAttendance;
+  const attendance = deps.calendarAttendance, registering = attendanceRegistration(deps); // D-266 R1: undefined unless LKB_ATTENDANCE_REGISTRATION=1
   if (attendance) {
     attendance.assertOwner(tenantId);
     await deps.validateTenant(); await attendance.verifyAccount();
@@ -219,7 +219,7 @@ export async function runPipelineTick(deps, run = false, {watch = false, signal}
     if (attendance) attendance.assertAcquisition(loaded);
     await notifications.wait(); const previousSource = state.source;
     try {
-      const prepared = attendance ? prepareWebinarSourceState(state, loaded.calendarAcquisition, loaded.candidates, checkedAt) : await reconcileWebinarRegistrationState({state, tenantId, candidates: loaded.candidates, now,
+      const prepared = attendance && !registering ? prepareWebinarSourceState(state, loaded.calendarAcquisition, loaded.candidates, checkedAt) : await reconcileWebinarRegistrationState({state, tenantId, candidates: loaded.candidates, now, expireUnconfirmed: Boolean(registering),
         validate: validateWebinarRegistration, confirm: confirmWebinarRegistration, createUUID: randomUUID,
         value: loaded.calendarAcquisition, checkedAt, prepare: prepareWebinarSourceState,
         persistSync: value => { assertOwned(); writeWebinarOperationState(statePath, value); return undefined; }});
@@ -252,8 +252,8 @@ export async function runPipelineTick(deps, run = false, {watch = false, signal}
           if (typeof tags.testData !== 'boolean' || persisted.testData !== tags.testData || persisted.careerGuidance !== tags.careerGuidance)
             throw new Error('Capture staging tags were not durably preserved'); }
         await announceScheduled(deps.autojoin, item, tags, log); },
-      register: acquired => attendance ? undefined : serializeOperation(() => runWebinarRegistrations({state, tenantId, candidates,
-        acquisition: {...acquired, state: state.source.reconciliation}, now, config: deps.registrationConfig,
+      register: acquired => attendance && !registering ? undefined : serializeOperation(() => runWebinarRegistrations({state, tenantId, candidates,
+        acquisition: {...acquired, state: state.source.reconciliation}, now, config: registering?.config ?? deps.registrationConfig, attendanceApproved: registering?.approved,
         register: deps.registerWebinar, update, validate: validateWebinarRegistration, confirm: confirmWebinarRegistration, createUUID: randomUUID}))});};
     if (autonomous) await runAutonomousCycles({cycle, drain: () => pool.drain(), signal, wait: deps.schedulerWait, log,
       now: () => Date.parse(now())});

@@ -1,0 +1,27 @@
+<!doctype html>
+<html><head><title>Webinar Registration - Zoom (local fixture)</title></head>
+<body>
+<main id="page">
+  <h1>Career guidance webinar</h1>
+  <form id="reg" onsubmit="return false">
+    <!--NAME-->
+    <label for="email">Email Address*</label><input id="email" name="email" type="text" required>
+    <label for="confirm">Confirm Email Address*</label><input id="confirm" name="confirm_email" type="text" required>
+    <!--ORG-->
+    <label for="phone">Phone</label><input id="phone" name="phone" type="text">
+    <label><input id="news" type="checkbox"> Send me product news</label>
+    <!--EXTRA-->
+    <button id="submit" type="button">Register</button>
+  </form>
+</main>
+<script>
+  document.getElementById("submit").addEventListener("click", () => {
+    const value = id => document.getElementById(id) ? document.getElementById(id).value : undefined;
+    window.__posted = {first: value("first"), last: value("last"), full: value("full"), email: value("email"), confirm: value("confirm"), org: value("org"), phone: value("phone")};
+    if (window.__noSuccess) return;
+    document.getElementById("page").innerHTML = window.__successHtml ||
+      "<h2>Thank you for registering</h2><p>Webinar ID: 812 3456 7890</p><a href='https://us02web.zoom.us/w/81234567890?tk=fixture-token'>Join</a>";
+  });
+</script>
+<!--SCRIPT-->
+</body></html>

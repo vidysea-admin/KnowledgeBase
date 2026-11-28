@@ -2,6 +2,7 @@
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
 import type { AutoRecordCandidateInput, WebinarReconciliationResult } from "@lkb/core";
+import { validWebinarId, registrationProviderFor } from "./registration-settings.js";
 
 export const REGISTRATION_REASONS = [
   "approval-required", "sender-unverified", "not-webinar", "source-unresolved", "source-incomplete",
@@ -10,6 +11,8 @@ export const REGISTRATION_REASONS = [
   "request-policy-refused", "request-policy-unproved", "script-isolation-unproved", "redirect-refused",
   "form-mismatch", "captcha-required", "payment-required", "consent-required", "unsupported-form",
   "challenge-payment-login", "missing-required-data", "invalid-profile-values", "form-changed",
+  // D-266 R1: precise public stops for fill-and-click forms; older values above stay readable from stored state.
+  "phone-required", "login-required", "unknown-field", "registration-closed", "registration-unconfirmed", "not-a-meeting",
 ] as const;
 export type RegistrationReason = typeof REGISTRATION_REASONS[number];
 export interface RegistrationIdentity { sourceOccurrenceKey: string; sourceIds: string[]; sessionKeys: string[] }
@@ -33,8 +36,10 @@ export function registrationIdentityForSource(candidate: AutoRecordCandidateInpu
 
 export function registrationSourceReason(candidate: AutoRecordCandidateInput,
   inventory: {classification: string; occurrenceKey: string} | undefined,
-  occurrences: Record<string, {unresolved?: string; accepted?: boolean}>): RegistrationReason | undefined {
-  if (candidate.status !== "approved" && candidate.status !== "auto_approved") return "approval-required";
+  occurrences: Record<string, {unresolved?: string; accepted?: boolean}>, attendanceApproved = false): RegistrationReason | undefined {
+  // D-266 R1: in attendance mode 'all' an authenticated, not-yet-judged mail counts as auto-approved (as D-261 does for joins).
+  const pendingAuthenticated = attendanceApproved && candidate.status === "pending" && candidate.senderAuthenticated === true;
+  if (candidate.status !== "approved" && candidate.status !== "auto_approved" && !pendingAuthenticated) return "approval-required";
   if (candidate.status === "auto_approved" && candidate.senderAuthenticated !== true) return "sender-unverified";
   if (!inventory || inventory.classification !== "webinar") return "not-webinar";
   const source = occurrences[inventory.occurrenceKey];
@@ -58,8 +63,11 @@ export function registrationConfigurationReason(config: any, candidate: AutoReco
     (config.operator.organization !== undefined && !bounded(config.operator.organization)) ||
     !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(config.operator.email)) return "profile-required";
   const form = config.form;
-  if (form && form.mode !== "native-html") return "unsupported-form";
-  if (!form || !bounded(form.formSelector) || !bounded(form.submitSelector) ||
+  if (form?.mode === "fill-and-click") {
+    // Built-in provider profile: the browser finds fields itself and refuses anything beyond name, email, organisation.
+    if (Object.keys(form).some(key => !["mode", "provider"].includes(key)) || !["zoom", "zoho"].includes(form.provider)) return "form-required";
+  } else if (form && form.mode !== "native-html") return "unsupported-form";
+  else if (!form || !bounded(form.formSelector) || !bounded(form.submitSelector) ||
     !form.fields || typeof form.fields !== "object" || Array.isArray(form.fields) ||
     Object.keys(form.fields).some(key => !keys.includes(key)) ||
     ["firstName", "lastName", "email"].some(key => !bounded(form.fields[key])) ||
@@ -76,12 +84,15 @@ export function registrationConfigurationReason(config: any, candidate: AutoReco
     config.allowedHosts.length < 1 || config.allowedHosts.length > 20 ||
     config.allowedHosts.some((host: unknown) => !bounded(host, 253) || !/^[a-z0-9.-]+$/.test(host)) ||
     !config.allowedHosts.includes(url.hostname)) return "scope-denied";
+  if (form.mode === "fill-and-click" && (registrationProviderFor(candidate.registrationUrl) !== form.provider ||
+    config.allowedHosts.some((host: string) => host !== url.hostname))) return "scope-denied";
   return undefined;
 }
 
 export function registrationConfigurationFailure(error: unknown): RegistrationReason {
   const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
-  return code === "denied" ? "scope-denied" : code === "unapproved" ? "profile-required" :
+  return code === "denied" ? "scope-denied" : code === "unapproved" ? "profile-required" : code === "not-meeting" ? "not-a-meeting" :
+    code === "unsupported" ? "unsupported-form" :
     code === "unavailable" ? "configuration-required" : "configuration-invalid";
 }
 
@@ -94,6 +105,7 @@ const BROWSER_REASONS: Record<string, RegistrationReason> = {
   challenge_payment_login: "challenge-payment-login", field_mismatch: "missing-required-data",
   unknown_required: "missing-required-data", submit_mismatch: "form-mismatch", required_consent: "consent-required",
   unconfigured_consent: "consent-required", invalid_values: "invalid-profile-values", changed_after_validation: "form-changed",
+  phone: "phone-required", login: "login-required", unknown_field: "unknown-field", closed: "registration-closed",
 };
 export function registrationResultReason(result: unknown): RegistrationReason {
   if (!result || typeof result !== "object") return "submission-uncertain";
@@ -117,8 +129,8 @@ function registrationConfigurationHash(config: any): string {
   const fields = ["firstName", "lastName", "email", "organization"];
   return createHash("sha256").update(JSON.stringify([
     config.python, config.profileDir, config.browserExecutable ?? null, [...config.allowedHosts].sort(),
-    fields.map(key => config.operator[key] ?? null), config.form.mode, config.form.formSelector,
-    config.form.submitSelector, fields.map(key => config.form.fields[key] ?? null),
+    fields.map(key => config.operator[key] ?? null), config.form.mode, ...(config.form.mode === "fill-and-click" ? [config.form.provider] : [config.form.formSelector,
+      config.form.submitSelector, fields.map(key => config.form.fields[key] ?? null)]),
   ])).digest("hex");
 }
 
@@ -130,13 +142,21 @@ export async function runWebinarRegistrations(input: {
   validate: (value: any, tenantId: string, checkedAt: string) => any;
   confirm: (attempt: any, tenantId: string, candidates: AutoRecordCandidateInput[], checkedAt: string) => any;
   createUUID: () => string;
+  /** D-266 R1 (attendance only): pending mails from authenticated senders may register. */
+  attendanceApproved?: (candidate: AutoRecordCandidateInput) => boolean;
+  /** D-266 R1 (attendance only): no confirmation within 24h, or by the start, ends the wait as registration-unconfirmed. */
+  expireUnconfirmed?: boolean;
 }) {
   const {state, tenantId, candidates, now, update} = input;
   if (!input.acquisition) {
     for (const [id, row] of Object.entries(state.operations)) {
       if (!row.registration || row.registration.phase === "confirmed") continue;
-      const proof = input.confirm(row.registration, tenantId, candidates, new Date(now()).toISOString());
+      const checkedAt = new Date(now()).toISOString(), attempt = row.registration;
+      const proof = input.confirm(attempt, tenantId, candidates, checkedAt);
       if (proof) await update(id, {registration: proof, registrationReason: undefined});
+      else if (input.expireUnconfirmed && attempt.phase === "awaiting-confirmation" &&
+        (Date.parse(checkedAt) - Date.parse(attempt.attemptedAt) >= 24 * 3600000 || checkedAt >= attempt.startTime)) await update(id, {
+        registration: {...attempt, phase: "action_required"}, registrationReason: "registration-unconfirmed"});
       else if (row.registration.phase === "submitting") await update(id, {
         registration: {...row.registration, phase: "uncertain"}, registrationReason: "submission-uncertain"});
     }
@@ -159,12 +179,12 @@ export async function runWebinarRegistrations(input: {
     const title = candidate.title.replace(/https?:\/\/\S+/gi, "[link removed]");
     const blocked = async (registrationReason: RegistrationReason) => update(inventory.reviewKey, {
       status: "action_required", reason: "needs-registration", title, registrationReason});
-    const sourceReason = registrationSourceReason(candidate, inventory, input.acquisition.state.occurrences);
+    const sourceReason = registrationSourceReason(candidate, inventory, input.acquisition.state.occurrences, input.attendanceApproved?.(candidate) === true);
     if (sourceReason) { await blocked(sourceReason); continue; }
     const registrationIdentity = registrationIdentityForSource(candidate, inventory.occurrenceKey, input.acquisition.state.occurrences);
     if (!registrationIdentity) { await blocked("source-incomplete"); continue; }
     let config;
-    try { config = input.config?.({...candidate, registrationIdentity}); }
+    try { config = await input.config?.({...candidate, registrationIdentity}); }
     catch (error) { await blocked(registrationConfigurationFailure(error)); continue; }
     const configReason = registrationConfigurationReason(config, candidate);
     if (configReason || !input.register) { await blocked(configReason ?? "configuration-invalid"); continue; }
@@ -186,7 +206,11 @@ export async function runWebinarRegistrations(input: {
     const phase = result?.status === "submitted" ? "awaiting-confirmation" : result?.status === "action_required" ? "action_required" : "uncertain";
     const preSubmitEvidence = phase === "action_required" && result?.submissionDisposition === "not-attempted"
       ? {disposition: "not-attempted", configurationHash} : undefined;
-    await update(inventory.reviewKey, {registration: {...registration, phase, ...(preSubmitEvidence ? {preSubmitEvidence} : {})},
+    // D-266 R1: a fill-and-click attempt records its provider and, when the success page showed it, the webinar id the
+    // provider's confirmation mail must carry (that mail arrives in another thread from another sender).
+    const provider = config.form.mode === "fill-and-click" ? {provider: config.form.provider,
+      ...(phase === "awaiting-confirmation" && validWebinarId(config.form.provider, result?.webinarId) ? {webinarId: result.webinarId} : {})} : {};
+    await update(inventory.reviewKey, {registration: {...registration, ...provider, phase, ...(preSubmitEvidence ? {preSubmitEvidence} : {})},
       registrationReason: registrationResultReason(result)});
   }
 }

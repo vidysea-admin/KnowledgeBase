@@ -34,3 +34,28 @@ export function describeSkip(s: SkippedItem): string {
   const meaning = EXPLAINED_SKIP_REASONS.includes(s.reason) ? ` — ${SKIP_REASON_MEANING[s.reason]}` : "";
   return `  skip [${s.reason}]${detail} — ${s.source}:${s.sourceId} "${s.title}"${meaning}`;
 }
+
+/** D-266 R1: the public label and operator sentence for a registration stop (row reason stays "needs-registration", and
+ * every older registrationReason value stays readable). Only these values carry a precise label. */
+export const REGISTRATION_SKIP_LABEL: Readonly<Record<string, string>> = {
+  "payment-required": "registration-needs-payment", "challenge-payment-login": "registration-needs-payment",
+  "captcha-required": "registration-needs-captcha", "phone-required": "registration-needs-phone",
+  "login-required": "registration-needs-login", "unknown-field": "registration-needs-unknown-field",
+  "missing-required-data": "registration-needs-unknown-field", "consent-required": "registration-needs-consent",
+  "registration-closed": "registration-closed", "registration-unconfirmed": "registration-unconfirmed", "not-a-meeting": "not-a-meeting",
+};
+export const REGISTRATION_SKIP_MEANING: Readonly<Record<string, string>> = {
+  "registration-needs-payment": "the registration page asks for payment, a card or a sign-in, so the bot did not register",
+  "registration-needs-captcha": "the registration page has a captcha, so the bot did not register",
+  "registration-needs-phone": "the registration page requires a phone number, so the bot did not register",
+  "registration-needs-login": "the registration page requires signing in, so the bot did not register",
+  "registration-needs-unknown-field": "the registration page requires a field other than name, email and organisation, so the bot did not register",
+  "registration-needs-consent": "the registration page requires ticking a consent box, so the bot did not register",
+  "registration-closed": "registration for this meeting is closed",
+  "registration-unconfirmed": "the bot registered but no confirmation mail with a join link arrived in time",
+  "not-a-meeting": "the link is a watch page (for example YouTube), not a meeting the bot can join",
+};
+export function describeRegistrationReason(reason: unknown): string | undefined {
+  const label = typeof reason === "string" && Object.hasOwn(REGISTRATION_SKIP_LABEL, reason) ? REGISTRATION_SKIP_LABEL[reason]! : undefined;
+  return label ? `${label} — ${REGISTRATION_SKIP_MEANING[label]}` : undefined;
+}

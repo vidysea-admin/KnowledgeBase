@@ -13,6 +13,7 @@ const {launchControlledRecording} = await import('../../packages/meeting-bot/src
 const {createTelegramChannel} = await import('../../packages/meeting-bot/src/capture/notify/telegram-channel.ts');
 const {createBrowserRegistrationExecutor} = await import('../../packages/meeting-bot/src/joiners/browser-joiner.ts');
 const {createRegistrationPolicyResolver} = await import('./registration/registration-policy-host.ts');
+const {createAttendanceRegistrationConfig} = await import('../../packages/meeting-bot/src/calendar/registration-settings.ts');
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 export function safeText(text) {
   // Feed errors can include opaque URLs; leave no query, fragment, userinfo or token in logs.
@@ -61,6 +62,11 @@ export function createPipelineDeps(env = process.env, inject = {}) {
       return createRegistrationPolicyResolver({stateDir: join(ROOT, 'raw', 'webinars'), tenantId: verifiedTenant,
         runtime: {python: runtime.python, profileDir: runtime.profileDir, browserExecutable: runtime.browserExecutable, timeoutMs: runtime.timeoutMs}})(candidate);
     },
+    // D-266 R1: the hosted bot cannot read the API's policy store; its identity and runtime come from settings only.
+    attendanceRegistrationConfig: candidate => {
+      if (!verifiedTenant || verifiedTenant !== env.LKB_TENANT_ID) throw new Error('Registration requires current verified lane ownership');
+      return createAttendanceRegistrationConfig({identity: env.LKB_REGISTRATION_IDENTITY, runtime: registrationExecutor.registrationConfig})(candidate);
+    },
     loadCalendarAcquisition: createHttpCalendarLoader(api, env.LKB_API_KEY, undefined, {tenantId: env.LKB_TENANT_ID}),
     loadCandidates: async (refresh = false) => {
       if (refresh) {
@@ -105,4 +111,25 @@ export function captureWait(ms, signal) {
     const timer = setTimeout(finish, ms); signal.addEventListener('abort', finish, {once: true});
     if (signal.aborted) finish();
   });
+}
+
+/** D-266 R1: attendance-mode registration is off unless LKB_ATTENDANCE_REGISTRATION=1. Before any browser opens, the
+ * registration link passes the same tenant join rules as a join (deny rules, opt-out), and the authenticated rule set must be
+ * in attendance mode 'all' (the mode in which mailed links are attended at all, D-261). Every refusal is fail-closed. */
+export function attendanceRegistration(deps) {
+  if (!deps.calendarAttendance || deps.env.LKB_ATTENDANCE_REGISTRATION !== '1') return undefined;
+  const denied = () => Object.assign(new Error('Registration refused by join rules'), {code: 'denied'});
+  return {
+    approved: () => true, // pending + authenticated sender only (registrationSourceReason); rules and mode are checked below
+    config: async candidate => {
+      if (typeof deps.applyJoinRules !== 'function' || typeof deps.attendanceRegistrationConfig !== 'function') throw denied();
+      const item = {sessionKey: `gmail:${candidate.id}`, source: 'gmail', sourceId: candidate.id, title: candidate.title,
+        startTime: candidate.startTime, endTime: candidate.endTime, meetingUrl: candidate.registrationUrl, sender: candidate.senderEmail};
+      let mode;
+      const ruled = await deps.applyJoinRules({toSchedule: [item], skipped: []}, {readOnly: true, now: deps.now(), remote: true,
+        selectWithRules: authority => { mode = authority?.document?.stored?.ruleSet?.attendanceMode; return {toSchedule: [item], skipped: []}; }});
+      if (mode !== 'all' || !ruled?.toSchedule?.some(row => row.sourceId === candidate.id)) throw denied();
+      return deps.attendanceRegistrationConfig(candidate);
+    },
+  };
 }

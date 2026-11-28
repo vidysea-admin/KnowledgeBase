@@ -5,6 +5,7 @@ import path from "node:path";
 import { reconcileWebinarSources, type CalendarEvent, type WebinarReconciliationState } from "../calendar-client.js";
 import type { AutoRecordCandidateInput } from "../auto-join.js";
 import { REGISTRATION_REASONS, freshRegistrationConfirmation } from "../registration-workflow.js";
+import { providerMailDomain, providerMeetingId, validWebinarId } from "../registration-settings.js";
 import { projectWebinarInventory, projectWebinarRegistrations, webinarSessionKey, isDirectWebinarJoin, type WebinarRegistrationAttempt } from "../auto-record-policy.js";
 export type { WebinarRegistrationAttempt } from "../auto-record-policy.js";
 
@@ -127,7 +128,10 @@ function validateOperations(value: unknown, tenantId: string, checkedAt: string)
 }
 
 export function validateWebinarRegistration(value: unknown, tenantId: string, checkedAt: string): WebinarRegistrationAttempt {
-  object(value, ["tenantId", "sourceId", "sourceMessageId", "threadId", "registrationUrl", "organizerEmail", "startTime", "endTime", "attemptId", "attemptedAt", "phase", "confirmationMessageId", "confirmedAt", "meetingUrl", "baselineMessageIds", "preSubmitEvidence"]);
+  object(value, ["tenantId", "sourceId", "sourceMessageId", "threadId", "registrationUrl", "organizerEmail", "startTime", "endTime", "attemptId", "attemptedAt", "phase", "confirmationMessageId", "confirmedAt", "meetingUrl", "baselineMessageIds", "preSubmitEvidence", "provider", "webinarId"]);
+  // D-266 R1: optional, so rows written before the fields existed still load.
+  if ((value.provider !== undefined && !["zoom", "zoho"].includes(value.provider)) ||
+    (value.webinarId !== undefined && !validWebinarId(value.provider, value.webinarId))) invalid();
   if (value.preSubmitEvidence !== undefined) {
     object(value.preSubmitEvidence, ["disposition", "configurationHash"]);
     if (value.phase !== "action_required" || value.preSubmitEvidence.disposition !== "not-attempted" ||
@@ -153,11 +157,17 @@ export function validateWebinarRegistration(value: unknown, tenantId: string, ch
 export function confirmWebinarRegistration(attempt: WebinarRegistrationAttempt, tenantId: string, candidates: AutoRecordCandidateInput[], checkedAt: string): WebinarRegistrationAttempt | undefined {
   validateWebinarRegistration(attempt, tenantId, checkedAt);
   if (!attempt.baselineMessageIds || attempt.phase === "confirmed" || attempt.phase === "action_required") return undefined;
-  const matches = candidates.filter(row => row.threadId === attempt.threadId && !attempt.baselineMessageIds!.includes(row.messageId!) && row.messageId !== attempt.sourceMessageId &&
-    typeof row.messageId === "string" && /^[A-Za-z0-9_-]{1,256}$/.test(row.messageId) && row.senderEmail === attempt.organizerEmail &&
-    row.startTime === attempt.startTime && row.endTime === attempt.endTime && row.status !== "rejected" && !row.cancelled &&
-    row.registrationOnly !== true && isDirectWebinarJoin(row.meetingUrl, row.startTime) &&
-    freshRegistrationConfirmation(row, attempt.attemptedAt, checkedAt));
+  const fresh = (row: AutoRecordCandidateInput) => !attempt.baselineMessageIds!.includes(row.messageId!) && row.messageId !== attempt.sourceMessageId &&
+    typeof row.messageId === "string" && /^[A-Za-z0-9_-]{1,256}$/.test(row.messageId) && row.status !== "rejected" && !row.cancelled &&
+    row.registrationOnly !== true && freshRegistrationConfirmation(row, attempt.attemptedAt, checkedAt);
+  const matches = candidates.filter(row => row.threadId === attempt.threadId && fresh(row) && row.senderEmail === attempt.organizerEmail &&
+    row.startTime === attempt.startTime && row.endTime === attempt.endTime && isDirectWebinarJoin(row.meetingUrl, row.startTime));
+  // D-266 R1: a provider confirmation (Zoom/Zoho) comes in a new thread from the provider. It binds only when the sender is
+  // authenticated on the provider's own domain and its direct join link carries the webinar id recorded at registration.
+  if (attempt.provider && attempt.webinarId) for (const row of candidates) if (!matches.includes(row) && fresh(row) &&
+    row.senderAuthenticated === true && providerMailDomain(attempt.provider, row.senderEmail) && isDirectWebinarJoin(row.meetingUrl, attempt.startTime) &&
+    providerMeetingId(attempt.provider, row.meetingUrl) === attempt.webinarId &&
+    (row.startTime === undefined || Math.abs(Date.parse(row.startTime) - Date.parse(attempt.startTime)) <= 3 * 3600000)) matches.push(row);
   if (matches.length !== 1) return undefined;
   const confirmed: WebinarRegistrationAttempt = {...attempt, phase: "confirmed", confirmationMessageId: matches[0]!.messageId,
     confirmedAt: checkedAt, meetingUrl: matches[0]!.meetingUrl};

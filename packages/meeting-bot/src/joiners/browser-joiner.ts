@@ -16,7 +16,7 @@
  */
 import type { Joiner, JoinOpts, JoinResult } from "../joiner.js";
 import { spawn, execFile } from "node:child_process";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 
 /** Playwright-shaped launcher, injected — never a direct `playwright` import in this file. */
 export type BrowserLauncher = (url: string, opts: JoinOpts) => Promise<JoinResult>;
@@ -48,7 +48,7 @@ export interface RegistrationInput {
   operator: { firstName: string; lastName: string; email: string; organization?: string };
   form: { mode: "native-html"; formSelector: string; submitSelector: string; fields: {
     firstName: string; lastName: string; email: string; organization?: string;
-  } };
+  } } | { mode: "fill-and-click"; provider: "zoom" | "zoho" };
   /** Test-only opt-in; production requires HTTPS. */
   localFixture?: boolean;
 }
@@ -56,6 +56,8 @@ export interface RegistrationResult {
   status: "submitted" | "uncertain" | "action_required";
   reason: string;
   submissionDisposition?: "not-attempted";
+  /** D-266 R1: provider webinar id read from a fill-and-click success page (digits only). */
+  webinarId?: string;
 }
 export interface RegistrationBrowserConfig {
   python: string; joinScript: string; profileDir: string;
@@ -92,20 +94,29 @@ export async function registerInBrowser(input: RegistrationInput,
       && ["127.0.0.1", "localhost"].includes(url.hostname)))) throw new Error("Registration URL refused");
   const keys = ["firstName", "lastName", "email", "organization"] as const;
   const operator = input.operator; const form = input.form;
-  if (!operator || !form || form.mode !== "native-html" || !form.fields || !bounded(form.formSelector, 256)
+  const fill = form?.mode === "fill-and-click";
+  if (fill && (Object.keys(form).some(k => !["mode", "provider"].includes(k)) || !["zoom", "zoho"].includes(form.provider)
+    || !operator || Object.keys(operator).some(k => !keys.includes(k as typeof keys[number]))
+    || ["firstName", "lastName", "email"].some(k => !bounded(operator[k as keyof typeof operator], 256))
+    || (operator.organization !== undefined && !bounded(operator.organization, 256))
+    || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(operator.email))) throw new Error("Registration operator or form refused");
+  if (!fill && (!operator || !form || form.mode !== "native-html" || !form.fields || !bounded(form.formSelector, 256)
     || !bounded(form.submitSelector, 256) || Object.keys(operator).some(k => !keys.includes(k as typeof keys[number]))
     || Object.keys(form.fields).some(k => !keys.includes(k as typeof keys[number]))
     || keys.some(k => k === "organization" && operator[k] === undefined && form.fields[k] === undefined
       ? false : !bounded(operator[k], 256) || !bounded(form.fields[k], 256))
     || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(operator.email)
-    || new Set(Object.values(form.fields)).size !== Object.values(form.fields).length)
+    || new Set(Object.values(form.fields)).size !== Object.values(form.fields).length))
     throw new Error("Registration operator or form refused");
   const timeoutMs = cfg.timeoutMs ?? 120_000;
   if (![cfg.python, cfg.joinScript, cfg.profileDir].every(isAbsolute)
     || !Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 300_000)
     throw new Error("Registration browser configuration refused");
-  const args = [cfg.joinScript, "about:blank", "--profile", cfg.profileDir, "--title", "LKB registration",
-    "--stop-file", `${cfg.profileDir}/registration-stop`, "--registration-stdin"];
+  // D-266 R1: script-driven provider pages run in sb_join_register.py's own browser session (page scripts on);
+  // the native-html path keeps sb_join.py with page scripts disabled.
+  const args = fill ? [join(dirname(cfg.joinScript), "sb_join_register.py"), "--fill-and-click-stdin", "--profile", cfg.profileDir]
+    : [cfg.joinScript, "about:blank", "--profile", cfg.profileDir, "--title", "LKB registration",
+      "--stop-file", `${cfg.profileDir}/registration-stop`, "--registration-stdin"];
   if (cfg.browserExecutable) args.push("--browser-executable", cfg.browserExecutable);
   const execute = cfg.execute ?? ((argv, payload, budget) => new Promise<RegistrationResult>(resolve => {
     const child = spawn(cfg.python, argv, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
@@ -149,7 +160,8 @@ export async function registerInBrowser(input: RegistrationInput,
           if (["submitted", "uncertain", "action_required"].includes(ev.status)
             && typeof ev.reason === "string" && /^[a-z_]{1,64}$/.test(ev.reason)
             && (ev.submissionDisposition === undefined || (ev.status === "action_required" && ev.submissionDisposition === "not-attempted")))
-            result = {status: ev.status, reason: ev.reason, ...(ev.submissionDisposition === "not-attempted" ? {submissionDisposition: "not-attempted" as const} : {})};
+            result = {status: ev.status, reason: ev.reason, ...(ev.submissionDisposition === "not-attempted" ? {submissionDisposition: "not-attempted" as const} : {}),
+              ...(ev.status === "submitted" && typeof ev.webinarId === "string" && /^\d{6,20}$/.test(ev.webinarId) ? {webinarId: ev.webinarId} : {})};
           else invalid = true;
         } catch {
           // Text progress is compatible; a truncated result cannot revive an earlier success.

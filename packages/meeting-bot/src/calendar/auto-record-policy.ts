@@ -197,6 +197,7 @@ export interface WebinarRegistrationAttempt {
   confirmationMessageId?: string; confirmedAt?: string; meetingUrl?: string;
   baselineMessageIds?: string[];
   preSubmitEvidence?: {disposition: "not-attempted"; configurationHash: string};
+  provider?: "zoom" | "zoho"; webinarId?: string; // D-266 R1: provider confirmation binding (another thread and sender)
 }
 
 export function projectWebinarRegistrations(input: {
@@ -210,7 +211,7 @@ export function projectWebinarRegistrations(input: {
     if (!rawProof) continue;
     const proof = input.validate(rawProof, tenantId, checkedAt);
 
-    const bound = reconciled.candidates.filter(row => row.threadId === proof.threadId && row.messageId !== proof.sourceMessageId &&
+    const bound = reconciled.candidates.filter(row => (row.threadId === proof.threadId || (proof.provider !== undefined && row.messageId === proof.confirmationMessageId)) && row.messageId !== proof.sourceMessageId &&
       typeof row.messageId === "string" && /^[A-Za-z0-9_-]{1,256}$/.test(row.messageId) && isDirectWebinarJoin(row.meetingUrl, row.startTime ?? "") &&
       (row.messageId === proof.confirmationMessageId || row.senderEmail === proof.organizerEmail ||
         (row.startTime === proof.startTime && row.endTime === proof.endTime)) && row.status !== "rejected" && !row.cancelled);
@@ -249,7 +250,7 @@ type RegistrationLifecycle = Parameters<typeof runWebinarRegistrations>[0];
 export async function reconcileWebinarRegistrationState<S extends RegistrationLifecycle["state"], P extends {state: S}, V>(input: {
   state: S; tenantId: string; candidates: RegistrationLifecycle["candidates"]; now: RegistrationLifecycle["now"];
   validate: RegistrationLifecycle["validate"]; confirm: RegistrationLifecycle["confirm"]; createUUID: RegistrationLifecycle["createUUID"];
-  value: V; checkedAt: string; prepare: (state: S, value: V, candidates: RegistrationLifecycle["candidates"], checkedAt: string) => P;
+  expireUnconfirmed?: RegistrationLifecycle["expireUnconfirmed"]; value: V; checkedAt: string; prepare: (state: S, value: V, candidates: RegistrationLifecycle["candidates"], checkedAt: string) => P;
   /** Atomic lane-owned file commit; async storage requires its own serialized/CAS boundary. */
   persistSync: (state: S) => undefined;
 }): Promise<P> {

@@ -60,7 +60,7 @@ test("registration refuses invalid hosts/operator/selectors before execution", a
     {url: "http://organizer.example/register"}, {allowedHosts: ["*.example"]},
     {operator: {...registration.operator, firstName: ""}},
     {operator: {...registration.operator, organization: "Invented"}},
-    {form: {...registration.form, fields: {...registration.form.fields, lastName: "#first"}}},
+    {form: {...registration.form, fields: {...(registration.form as Extract<RegistrationInput["form"], {mode: "native-html"}>).fields, lastName: "#first"}}},
   ]) await assert.rejects(registerInBrowser({...registration, ...patch}, cfg));
   assert.equal(calls, 0);
 });
@@ -164,4 +164,34 @@ test("system-audio-joiner: join/stop delegate to the injected capture functions"
 
   await joiner.stop("sys-sess");
   assert.deepEqual(calls.stopped, ["sys-sess"]);
+});
+
+// D-266 R1: script-driven provider pages (Zoom, Zoho) use sb_join_register.py's own session; no selectors, bot identity only.
+const fill: RegistrationInput = {url: "https://us02web.zoom.us/webinar/register/WN_fixture", allowedHosts: ["us02web.zoom.us"],
+  operator: {firstName: "Fixture", lastName: "Bot", email: "bot@example.org"}, form: {mode: "fill-and-click", provider: "zoom"}};
+test("fill-and-click registration runs sb_join_register.py with bounded stdin and refuses invented providers or fields", async () => {
+  let seen: string[] = [];
+  const cfg = {python: resolve("python.exe"), joinScript: resolve("py/sb_join.py"), profileDir: resolve("profile"),
+    execute: async (args: string[], payload: string) => {seen = args; assert.deepEqual(JSON.parse(payload), fill);
+      return {status: "submitted" as const, reason: "awaiting_confirmation"};}};
+  assert.equal((await registerInBrowser(fill, cfg)).status, "submitted");
+  assert.deepEqual(seen, [join(dirname(cfg.joinScript), "sb_join_register.py"), "--fill-and-click-stdin", "--profile", cfg.profileDir]);
+  assert.ok(!seen.includes(fill.url) && !seen.includes(fill.operator.email));
+  let calls = 0; const counting = {...cfg, execute: async () => {calls++; return {status: "submitted" as const, reason: "x"};}};
+  for (const form of [{mode: "fill-and-click", provider: "webex"}, {mode: "fill-and-click", provider: "zoom", formSelector: "form"}])
+    await assert.rejects(registerInBrowser({...fill, form} as unknown as RegistrationInput, counting));
+  await assert.rejects(registerInBrowser({...fill, operator: {...fill.operator, phone: "1"}} as unknown as RegistrationInput, counting));
+  await assert.rejects(registerInBrowser({...fill, url: "https://evil.example/webinar/register/WN_x"}, counting));
+  assert.equal(calls, 0);
+});
+test("fill-and-click child result keeps a digits-only webinar id and drops anything else", async () => {
+  for (const [webinarId, expected] of [["81234567890", "81234567890"], ["81234567890?tk=secret", undefined], [42, undefined]] as const) {
+    const dir = mkdtempSync(join(tmpdir(), "registration-fill-"));
+    try {
+      writeFileSync(join(dir, "sb_join_register.py"), `process.stdin.resume(); process.stdin.on('end', () => process.stdout.write(${JSON.stringify(
+        JSON.stringify({event: "registration-result", status: "submitted", reason: "awaiting_confirmation", webinarId}) + "\n")}, () => process.exit(0)));`);
+      const result = await registerInBrowser(fill, {python: process.execPath, joinScript: join(dir, "sb_join.py"), profileDir: dir, timeoutMs: 30000});
+      assert.deepEqual(result, {status: "submitted", reason: "awaiting_confirmation", ...(expected ? {webinarId: expected} : {})});
+    } finally { rmSync(dir, {recursive: true, force: true}); }
+  }
 });
