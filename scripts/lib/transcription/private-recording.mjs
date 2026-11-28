@@ -198,8 +198,12 @@ export function detectSilentIntervals(audioPath, { durationSeconds, spawn = chil
   // itself logs count, a second audio stream (unmeasured speech) refuses, and -map_metadata -1 drops output tags.
   const lines = r.stderr.split(/\r?\n/), at = lines.indexOf("Stream mapping:");
   if (at < 0 || lines.slice(0, at).filter(l => /^\s*Stream #0:\d+.*?: Audio:/.test(l)).length !== 1) silenceFail("silence detection needs exactly one audio stream");
+  // D-267: ffmpeg >= 6 logs `[Parsed_silencedetect_0 @ ..]`, ffmpeg 5.x (the hosted image) `[silencedetect @ ..]`. Silence text at
+  // line start in any OTHER form fails closed (no evidence = full guard) instead of silently parsing to 0 intervals.
+  const accepted = /^\[(?:Parsed_silencedetect_\d+|silencedetect) @ [^\]]+\] silence_(start|end): (-?\d+(?:\.\d+)?(?:e[-+]?\d+)?)(?: |$)/;
+  if (lines.slice(at).some(l => /^\[[^\]]*\] silence_(?:start|end):/.test(l) && !accepted.test(l))) silenceFail("unrecognised silencedetect output");
   const intervals = []; let open = null;
-  for (const m of lines.slice(at).map(l => /^\[Parsed_silencedetect_\d+ @ [^\]]+\] silence_(start|end): (-?\d+(?:\.\d+)?(?:e[-+]?\d+)?)(?: |$)/.exec(l)).filter(Boolean)) {
+  for (const m of lines.slice(at).map(l => accepted.exec(l)).filter(Boolean)) {
     const value = Number(m[2]);
     if (!Number.isFinite(value) || (m[1] === "start") !== (open === null)) silenceFail("unpaired silence start/end");
     if (m[1] === "start") open = value; else { intervals.push([open, value]); open = null; }

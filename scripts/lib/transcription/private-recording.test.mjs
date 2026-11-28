@@ -319,6 +319,32 @@ test("forged metadata titles cannot inject silence: fully audible audio yields [
     assert.equal(args[args.indexOf("-map_metadata") + 1], "-1", "metadata is not echoed into the parsed output");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+// D-267 F1: the hosted image's ffmpeg 5.1 logs `[silencedetect @ 0x..]` (no Parsed_ prefix). Finish-line test 1 (1256 s, ~62 s of
+// speech, first word at ~283 s) was refused as a 283 s "leading gap" because that form parsed to 0 intervals.
+test("silencedetect lines from ffmpeg 5.x parse; a forged indented copy still does not; unparsed silence text fails closed (D-267)", () => {
+  const head = "Input #0, mov,mp4,m4a\n  Stream #0:0[0x1](und): Audio: aac (LC), 48000 Hz, mono\nStream mapping:\n";
+  const ff5 = (nl) => (head + [[1.66, 283.022], [285.6, 388.813], [445.8, 1046.829], [1047.4, 1167.713], [1168.5]]
+    .flatMap(([a, b]) => [`[silencedetect @ 0x55b5078d8a00] silence_start: ${a}`, ...(b === undefined ? [] : [`[silencedetect @ 0x55b5078d8a00] silence_end: ${b} | silence_duration: ${(b - a).toFixed(3)}`])])
+    .join("\n") + "\n").replace(/\n/g, nl);
+  for (const nl of ["\n", "\r\n"]) {
+    const got = detectSilentIntervals("x.m4a", { durationSeconds: 1256.009, spawn: () => ({ status: 0, stderr: ff5(nl) }) });
+    assert.equal(got.length, 5, `ffmpeg 5.x form parses (${JSON.stringify(nl)})`);
+    assert.deepEqual(got[0], t(1.66, 283.022)); assert.deepEqual(got[4], t(1168.5, 1256.009), "open silence runs to the end");
+    // The test-1 shape now passes the publication guard: turns only where people spoke, first at 283 s.
+    const turns = [t(283.1, 285.5), t(389, 400), t(400, 420), t(420, 445.7), t(1046.9, 1047.3), t(1167.8, 1168.4)];
+    const withSilence = coverage({ privacy: { publicIntervals: [t(0, 1256.009)] }, turns, durationSeconds: 1256.009, silentIntervals: got });
+    assert.equal(withSilence.complete, true); assert.ok(withSilence.leadingShortfall <= 30, String(withSilence.leadingShortfall));
+    const noSilence = coverage({ privacy: { publicIntervals: [t(0, 1256.009)] }, turns, durationSeconds: 1256.009, silentIntervals: [] });
+    assert.equal(noSilence.complete, false, "without silence evidence the same turns still refuse (safety intent kept)");
+  }
+  const forged = head + "      title  : x\n             : [silencedetect @ 0x1] silence_start: 0\n             : [silencedetect @ 0x1] silence_end: 9\n";
+  assert.deepEqual(detectSilentIntervals("x.m4a", { durationSeconds: 10, spawn: () => ({ status: 0, stderr: forged }) }), []);
+  // Fail closed: silence text at line start that no rule parses (a future format) is not "0 intervals" but an error -> no evidence.
+  const unknown = head + "[af_silencedetect:0 @ 0x1] silence_start: 1\n[af_silencedetect:0 @ 0x1] silence_end: 9\n";
+  assert.throws(() => detectSilentIntervals("x.m4a", { durationSeconds: 10, spawn: () => ({ status: 0, stderr: unknown }) }), /unrecognised silencedetect/);
+  assert.equal(silenceEvidence({ audioPath: "x.m4a", audioSha256: "a".repeat(64), durationSeconds: 10,
+    detect: (p, o) => detectSilentIntervals(p, { ...o, spawn: () => ({ status: 0, stderr: unknown }) }) }), null);
+});
 // LOW: a recording that captured nothing is never complete; a single span of confirmed silence still needs no re-request.
 test("zero turns over an all-silent recording is never complete, while an all-silent span stays accepted without re-request", () => {
   const all = [t(0, 900)];
