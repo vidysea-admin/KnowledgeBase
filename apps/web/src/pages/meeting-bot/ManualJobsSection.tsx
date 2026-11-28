@@ -13,23 +13,27 @@ export function joinedText(job: Pick<ManualJob, "joined" | "joinedAt">): string 
   }
 }
 /** D-265 W2: when the job was sent, reached the meeting door, was let in and ended, in the viewer's local time, plus how long the bot stood at the door. */
-export function timelineText(job: Pick<ManualJob, "requestedAt" | "waitingAt" | "joinedAt" | "endedAt" | "joined">, now: number = Date.now()): string {
+/** W2 review: "not admitted" only when the server measured it (joined "no") on an ended job; joined "unknown" (an older worker,
+ * or a live job) makes no admission claim; "waiting N min" only while the job is launching or running. */
+export function timelineText(job: Pick<ManualJob, "requestedAt" | "waitingAt" | "joinedAt" | "endedAt" | "joined" | "state">, now: number = Date.now()): string {
   const at = (iso: string) => new Date(iso).toLocaleTimeString();
   const parts = [`Sent ${at(job.requestedAt)}`];
+  const admitted = (job.joined === "yes" || job.joined === "assumed") && !!job.joinedAt;
+  const refused = job.joined === "no" && terminal(job) && !!job.endedAt;
+  const live = job.state === "running" || job.state === "launching";
   if (job.waitingAt) {
     parts.push(`at the door ${at(job.waitingAt)}`);
-    const admitted = (job.joined === "yes" || job.joined === "assumed") && job.joinedAt;
-    const end = admitted ? Date.parse(job.joinedAt!) : job.endedAt ? Date.parse(job.endedAt) : now;
-    const min = Math.max(0, Math.round((end - Date.parse(job.waitingAt)) / 60_000));
-    const how = min < 1 ? "less than 1 min" : `${min} min`;
-    parts.push(admitted || job.endedAt ? `(waited ${how} at the door)` : `(waiting ${how} at the door)`);
+    const min = (end: number) => { const m = Math.max(0, Math.round((end - Date.parse(job.waitingAt!)) / 60_000)); return m < 1 ? "less than 1 min" : `${m} min`; };
+    if (admitted) parts.push(`(waited ${min(Date.parse(job.joinedAt!))} at the door)`);
+    else if (refused) parts.push(`(waited ${min(Date.parse(job.endedAt!))} at the door)`);
+    else if (live && !job.endedAt) parts.push(`(waiting ${min(now)} at the door)`);
   }
-  if (job.joinedAt && (job.joined === "yes" || job.joined === "assumed")) parts.push(`admitted ${at(job.joinedAt)}`);
-  else if (job.waitingAt && job.endedAt) parts.push("not admitted");
+  if (admitted) parts.push(`admitted ${at(job.joinedAt!)}`);
+  else if (job.waitingAt && refused) parts.push("not admitted");
   if (job.endedAt) parts.push(`ended ${at(job.endedAt)}`);
   return parts.join(" · ").replace(" · (", " (");
 }
-const terminal = (job: ManualJob) => ["cancelled", "completed", "failed"].includes(job.state);
+const terminal = (job: Pick<ManualJob, "state">) => ["cancelled", "completed", "failed"].includes(job.state);
 /** Persistent server history survives navigation/reload. Cancel is intent until the owner acknowledges and exits. */
 export function ManualJobsSection({ apiKey, refresh }: { apiKey: string | null; refresh: number }): React.ReactElement {
   const [jobs, setJobs] = useState<ManualJob[]>([]), [message, setMessage] = useState("");

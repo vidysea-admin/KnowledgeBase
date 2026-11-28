@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { CAPTURE_JOBS, CaptureJobQueue } from "../../../apps/api/src/join-rules/capture-job-queue.js";
 import { createQueuedSendNowDeps } from "../../../apps/api/src/join-rules/send-now-queue.js";
 import type { ManualWorkerDeps } from "../../../packages/meeting-bot/src/manual-jobs/worker.js";
-import { istClock, jobSummaryMail, parseArgs, recordArgsFor, redactRecorderLine, runQueueOnce, type JobMailer } from "./queue-worker.js";
+import { defaultJobMailer, doorWaitMail, istClock, jobSummaryMail, parseArgs, recordArgsFor, redactRecorderLine, runQueueOnce, testContextMailer, type JobMailer } from "./queue-worker.js";
 import { QueueJobMirror } from "./queue-store.js";
 
 /** Typed from the queue, so the test never resolves a second `mongodb` copy for types. */
@@ -345,3 +345,51 @@ test("D-265 W2: the default mailer is off unless LKB_ALERT_EMAIL=1 and LKB_ALERT
   await on("[KB bot] x", "body");
   assert.equal(calls.length, 1); assert.deepEqual(calls[0]!.slice(0, 4), ["gmail", "users", "messages", "send"]);
 });
+
+const HOSTILE = "https://meet.google.com/abc-defg-hij?pwd=secret passcode";
+test("W2 review: hostile jobId, state and platform never reach the summary or the door mail (the whitelists are load-bearing)", () => {
+  const sum = jobSummaryMail({ jobId: HOSTILE, platform: HOSTILE, state: HOSTILE as never, requestedAt: "2026-11-28T11:35:36.000Z" });
+  noLeak(sum.subject + "\n" + sum.body);
+  assert.match(sum.body, /\(unrecognised id\)/); assert.match(sum.body, /Final state: unknown/);
+  const door = doorWaitMail({ jobId: HOSTILE, platform: HOSTILE }, new Date("2026-11-28T11:36:00.000Z"), new Date("2026-11-28T11:46:00.000Z"));
+  noLeak(door.subject + "\n" + door.body);
+  assert.match(door.body, /\(unrecognised id\)/);
+  // Extreme stamps never throw out of the mail builders (istStamp on an out-of-range date).
+  assert.doesNotThrow(() => jobSummaryMail({ jobId: "send-now-20261128113536-abcdef", platform: "meet", state: "failed", requestedAt: "+275760-09-13T00:00:00.000Z", endedAt: "-271821-04-20T00:00:00.000Z" }));
+});
+
+test("W2 review: under node --test the default mailer is the no-op (config/autojoin.json mails by default)", () => {
+  assert.ok(process.env.NODE_TEST_CONTEXT, "node --test sets NODE_TEST_CONTEXT");
+  assert.equal(defaultJobMailer(root, { NODE_TEST_CONTEXT: "child-v8" }), testContextMailer);
+  assert.notEqual(defaultJobMailer(root, { LKB_AUTOJOIN_CONFIG: path.join(root, "no-such-autojoin.json") }), testContextMailer);
+});
+
+test("W2 review: ownership lost at close still sends exactly ONE summary mail, then the error propagates", { skip }, () => withQueued(async ({ db, jobId }) => {
+  const q = new CaptureJobQueue(db), m = mailFixture();
+  const deps: ManualWorkerDeps = { ...noTicks, async launch(_root, _args, _env, onLine) {
+    onLine("[bot] recording until 11:00");
+    await new Promise(resolve => setTimeout(resolve, 50));
+    // Another party reaps the job: the owner's final write is refused.
+    await db.collection(CAPTURE_JOBS).updateOne({ _id: jobId as never }, { $set: { ownerId: "someone-else" } });
+  } };
+  await assert.rejects(runQueueOnce({ queue: q, tenants: ["a"], root, maxWaitS: 0, recordArgs: [], deps, sleep: async () => {}, log: m.log, mailer: m.mailer }), /ownership was lost/);
+  assert.equal(m.sent.length, 1, m.sent.map(x => x.subject).join(" | "));
+  assert.ok(m.sent[0]!.body.includes(jobId)); noLeak(m.sent[0]!.subject + m.sent[0]!.body);
+}));
+
+test("W2 review: a hung transport delays the exit by ONE mail timeout, not two (door mail and summary share the budget)", { skip }, () => withQueued(async ({ db }) => {
+  const clock = { t: Date.now() }, q = new CaptureJobQueue(db, () => new Date(clock.t)), logs: string[] = [];
+  let door!: () => void, attempts = 0;
+  const timers = { every: () => () => {}, sleep: async () => {} };
+  const hung: JobMailer = () => { attempts++; return new Promise<void>(() => {}); };
+  const deps: ManualWorkerDeps = { ...noTicks, async launch(_root, _args, _env, onLine) {
+    onLine("[bot] recording until 11:00"); clock.t += 11 * 60_000; door();
+  } };
+  const started = Date.now();
+  await runQueueOnce({ queue: q, tenants: ["a"], root, maxWaitS: 0, recordArgs: [], deps, sleep: async () => {}, log: l => logs.push(l), mailer: hung, mailTimeoutMs: 400,
+    mirror: (job, owner) => new QueueJobMirror(q, job, owner, timers), watch: fn => { door = fn; return () => {}; } });
+  const took = Date.now() - started;
+  assert.equal(attempts, 2, "both mails were attempted");
+  assert.ok(took < 750, `exit waited ${took} ms for two hung mails (sequential would be >= 800)`);
+  assert.equal(logs.filter(l => l.includes("mail skipped")).length, 2);
+}));

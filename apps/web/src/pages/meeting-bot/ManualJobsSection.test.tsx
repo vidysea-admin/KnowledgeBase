@@ -68,3 +68,22 @@ test("D-265 W2: the list shows each job's timeline as local times with how long 
   expect(screen.getByText(`meet — queued — meeting admission unknown — send-now-20261014100000-cccccc`)).toBeInTheDocument();
   expect(document.body.textContent).not.toContain("private-");
 });
+test("W2 review: 'not admitted' only for joined no on a terminal job; joined unknown makes no wait or admission claim; 'waiting' only while running/launching", async () => {
+  const { timelineText } = await import("./ManualJobsSection.js");
+  const base = { requestedAt: "2026-11-28T11:35:36Z", waitingAt: "2026-11-28T11:36:00Z" };
+  const now = Date.parse("2026-11-28T11:46:00Z");
+  // A terminal job from an older worker: admission was never measured.
+  const oldRow = timelineText({ ...base, state: "completed", joined: "unknown", endedAt: "2026-11-28T11:51:00Z" }, now);
+  expect(oldRow).not.toContain("not admitted"); expect(oldRow).not.toMatch(/wait/); expect(oldRow).toMatch(/ended \d/);
+  // Live and waiting: "waiting N min".
+  expect(timelineText({ ...base, state: "running", joined: "unknown" }, now)).toContain("(waiting 10 min at the door)");
+  expect(timelineText({ ...base, state: "launching", joined: "unknown" }, now)).toContain("(waiting 10 min at the door)");
+  // Owner silent or cancel pending: no live wait claim, no admission claim.
+  for (const state of ["unknown", "cancel-requested", "cancel-acknowledged"] as const) {
+    const text = timelineText({ ...base, state, joined: "unknown" }, now);
+    expect(text, state).not.toMatch(/wait|admitted/);
+  }
+  // joined "no" but the row is not terminal (cannot happen from the API, defensive): no "not admitted".
+  expect(timelineText({ ...base, state: "running", joined: "no", endedAt: "2026-11-28T11:51:00Z" }, now)).not.toContain("not admitted");
+  expect(timelineText({ ...base, state: "failed", joined: "no", endedAt: "2026-11-28T11:51:00Z" }, now)).toContain("(waited 15 min at the door) · not admitted");
+});
