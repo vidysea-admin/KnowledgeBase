@@ -10,7 +10,9 @@
  *   POST   /calendar/standing-meetings/:id/pause     200 view   (cancels the queued, unclaimed occurrence; bumps rev)
  *   POST   /calendar/standing-meetings/:id/resume    200 view   (bumps rev: an occurrence inside the lead window is queued again)
  *   DELETE /calendar/standing-meetings/:id           200 { id, deleted: true }   (also cancels the entry's queued occurrence)
- *   400 bad body   403 scope / tenant not served   404 not this tenant's entry   409 50 entries already   503 store unavailable
+ *   400 bad body   403 scope / tenant not served   404 not this tenant's entry   409 50 entries already (POST) or
+ *   standing_edit_conflict (PUT/pause/resume: the entry kept changing under the edit)   503 store unavailable
+ * Fix cycle 2: edits are compare-and-set on `rev` and cancel only older-revision queued jobs (store.ts editStanding).
  *
  * The link is checked by the SAME rules as hosted send-now (checkHostedLink) and re-checked by the bot's planSendNow
  * before it joins. No response carries the link (B10): platform and host only. Messages never echo the link.
@@ -21,7 +23,7 @@ import { Router, type Request, type Response } from "express";
 import { actorId, requireScope } from "../auth.js";
 import { checkHostedLink } from "../join-rules/send-now-queue.js";
 import { isValidTimeZone } from "./occurrence.js";
-import { MAX_STANDING_PER_TENANT, STANDING_ID, editStanding, publicView, type StandingFields, type StandingLink, type StandingMeetingsDepsValue } from "./store.js";
+import { MAX_STANDING_PER_TENANT, STANDING_ID, StandingEditConflict, editStanding, publicView, type StandingFields, type StandingLink, type StandingMeetingsDepsValue } from "./store.js";
 
 export type StandingMeetingsDeps = StandingMeetingsDepsValue;
 export const STANDING_SCOPE = "send-now";
@@ -83,6 +85,8 @@ export function createStandingMeetingsRouter(deps: StandingMeetingsDeps | undefi
     return id;
   };
   const unavailable = (res: Response) => res.status(503).json({ error: "standing_unavailable", message: "standing meetings are unavailable" });
+  const editFailed = (res: Response, error: unknown) => error instanceof StandingEditConflict
+    ? res.status(409).json({ error: error.code, message: "the entry changed during the edit; reload and try again" }) : unavailable(res);
   const notFound = (res: Response) => res.status(404).json({ error: "standing_not_found" });
   let indexes: Promise<void> | undefined;
   const ready = () => (indexes ??= d.store.ensureIndexes().catch(error => { indexes = undefined; throw error; }));
@@ -111,7 +115,7 @@ export function createStandingMeetingsRouter(deps: StandingMeetingsDeps | undefi
       const doc = await editStanding(d, tenantId, id, parsed.fields, parsed.link, actorId(req.auth));
       if (!doc) { notFound(res); return; }
       res.json(publicView(doc, d.now()));
-    } catch { unavailable(res); }
+    } catch (error) { editFailed(res, error); }
   });
   for (const [action, enabled] of [["pause", false], ["resume", true]] as const) {
     router.post(`${BASE}/:id/${action}`, scope, async (req, res) => {
@@ -122,7 +126,7 @@ export function createStandingMeetingsRouter(deps: StandingMeetingsDeps | undefi
         const doc = await editStanding(d, tenantId, id, { enabled }, undefined, actorId(req.auth));
         if (!doc) { notFound(res); return; }
         res.json(publicView(doc, d.now()));
-      } catch { unavailable(res); }
+      } catch (error) { editFailed(res, error); }
     });
   }
   router.delete(`${BASE}/:id`, scope, async (req, res) => {

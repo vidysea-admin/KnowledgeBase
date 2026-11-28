@@ -6,6 +6,10 @@
  * the job ends, so a rerun never queues a second job for the same occurrence; `rev` (store.ts) grows when an admin
  * changes when/where the bot goes or pauses/resumes, so the corrected occurrence gets a fresh key. After creating a
  * job the entry is read again: if it was deleted, paused or edited meanwhile, the new job is cancelled at once.
+ * Fix cycle 2: before queuing, the tick cancels this entry's queued jobs of OLDER revisions itself, and checks every
+ * earlier job of the same occurrence: while one is still live (claimed, running) nothing is queued (never two live jobs
+ * for one occurrence); once they are all terminal, a new job is queued only if none was ever claimed with the current
+ * link (`linkRev`): a corrected link gets a retry, a length/title/pause edit after the bot attended does not re-join.
  *
  *   node --import tsx scripts/webinar/send-now/standing-tick.ts --once
  *
@@ -19,7 +23,7 @@
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
-import { CaptureJobDuplicate, CaptureJobQueue, StandingOccurrenceExists } from "../../../apps/api/src/join-rules/capture-job-queue.js";
+import { CaptureJobDuplicate, CaptureJobQueue, StandingOccurrenceExists, terminalCaptureState } from "../../../apps/api/src/join-rules/capture-job-queue.js";
 import { checkHostedLink, servedTenants } from "../../../apps/api/src/join-rules/send-now-queue.js";
 import { requireDatabaseName } from "../../../apps/api/src/db-name.js";
 import { currentOrNextOccurrence } from "../../../apps/api/src/standing-meetings/occurrence.js";
@@ -55,11 +59,22 @@ export async function runStandingTick(o: StandingTickOptions): Promise<{ created
     if (!occ || t < occ.start.getTime() - lead || t >= occ.end.getTime()) continue;
     const link = checkHostedLink(entry.meetingUrl);
     if (!link.ok) { log(`[standing] ${entry._id} link refused (${link.reason}); no job`); continue; }
-    const occurrenceStart = occ.start.toISOString(), rev = entry.rev ?? 0;
+    const occurrenceStart = occ.start.toISOString(), rev = entry.rev ?? 0, linkRev = entry.linkRev ?? 0;
+    const key = `${entry._id}:${rev}:${occurrenceStart}`;
+    // Fix cycle 2: an edit's cancel may not have landed yet; take back this entry's older-revision queued jobs ourselves.
+    await o.queue.cancelQueuedStanding(entry.tenantId, entry._id, "standing", rev);
+    const earlier = (await o.queue.standingOccurrenceJobs(entry.tenantId, entry._id, occurrenceStart)).filter(j => j.standingKey !== key);
+    // Never two live jobs for one occurrence, even when a new link gives the new job a different activeKey.
+    if (earlier.some(j => !terminalCaptureState(j.state))) { log(`[standing] ${entry._id} an earlier job for ${occurrenceStart} is still live; waiting`); continue; }
+    // The bot already went (a job was claimed, then ended): only a corrected link earns a retry, not a length/title/pause edit.
+    if (earlier.some(j => j.claimedAt && (j.source?.linkRev ?? 0) === linkRev)) {
+      log(`[standing] ${entry._id} already attended ${occurrenceStart} with this link; no re-join`);
+      continue;
+    }
     try {
       const job = await o.queue.create(entry.tenantId, link, occ.end.toISOString(), {
         actor: "standing", notBefore: new Date(occ.start.getTime() - STANDING_EARLY_MS).toISOString(),
-        source: { kind: "standing", standingId: entry._id, occurrenceStart, title: entry.title }, standingKey: `${entry._id}:${rev}:${occurrenceStart}`,
+        source: { kind: "standing", standingId: entry._id, occurrenceStart, title: entry.title, rev, linkRev }, standingKey: key,
       });
       // Race: an admin may have deleted, paused or edited the entry between our read and this insert.
       const now2 = await o.store.get(entry.tenantId, entry._id);

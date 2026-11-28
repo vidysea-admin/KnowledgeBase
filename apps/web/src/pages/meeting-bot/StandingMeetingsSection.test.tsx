@@ -136,3 +136,14 @@ test("fix cycle 1: a new link typed while editing is sent; a 400 keeps the form 
   expect(screen.getByRole("button", { name: "Add standing meeting" })).toBeInTheDocument();
   expect((screen.getByLabelText("Title") as HTMLInputElement).value).toBe("");
 });
+
+test("fix cycle 2: a 409 edit conflict says someone else changed the entry (not the 50-entry limit)", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init?: RequestInit) => init?.method === "PUT"
+    ? reply({ error: "standing_edit_conflict", message: "the entry changed during the edit; reload and try again" }, 409) : reply({ meetings: [entry] })));
+  render(<StandingMeetingsSection apiKey="k" />);
+  const item = (await screen.findByText(/TOC weekly group/)).closest("li")!;
+  fireEvent.click(within(item).getByRole("button", { name: "Edit" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await screen.findByText(/Someone else changed this entry/);
+  expect(screen.queryByText(/maximum of 50/)).toBeNull();
+});

@@ -48,7 +48,8 @@ export interface CaptureJobDoc {
   /** D-266: who sent the job / who first asked to cancel it (actor ids only, never an email). */
   actor?: string; cancelledBy?: string;
 }
-export interface StandingJobSource { kind: "standing"; standingId: string; occurrenceStart: string; title: string }
+/** `rev` / `linkRev`: the entry's revision and link revision the job was queued from (absent on R2-era rows: read as 0). */
+export interface StandingJobSource { kind: "standing"; standingId: string; occurrenceStart: string; title: string; rev?: number; linkRev?: number }
 export interface CaptureJobCreateOptions { actor?: string; notBefore?: string; source?: StandingJobSource; standingKey?: string }
 /** yes = seen in the call; assumed = D-167 (no lobby signal on a non-Meet platform); no = ended with NO admission evidence recorded
  * (it includes reaped and cancelled jobs, so it means "never confirmed inside", not proof of refusal); unknown = not reported. */
@@ -157,12 +158,23 @@ export class CaptureJobQueue {
     return this.detail(tenantId, jobId);
   }
 
-  /** D-266 R2: a paused or deleted standing entry takes back its queued occurrence; a claimed one is left to run (cancel it by hand). */
-  async cancelQueuedStanding(tenantId: string, standingId: string, actor?: string): Promise<number> {
+  /**
+   * D-266 R2: a paused, edited or deleted standing entry takes back its queued occurrence; a claimed one is left to run
+   * (cancel it by hand). `belowRev` (fix cycle 2): cancel only jobs queued from an OLDER entry revision, so a job the tick
+   * already queued for the new revision survives the edit's own cancel. Absent (delete): every queued job of the entry.
+   */
+  async cancelQueuedStanding(tenantId: string, standingId: string, actor?: string, belowRev?: number): Promise<number> {
     const at = this.iso();
-    const result = await this.jobs.updateMany({ tenantId, state: "queued", activeKey: { $exists: true }, "source.standingId": standingId },
+    const older = belowRev === undefined ? {} : { $or: [{ "source.rev": { $lt: belowRev } }, { "source.rev": { $exists: false } }] };
+    const result = await this.jobs.updateMany({ tenantId, state: "queued", activeKey: { $exists: true }, "source.standingId": standingId, ...older },
       { $set: { state: "cancelled", cancelRequested: true, updatedAt: at, ...(actor ? { cancelledBy: actor } : {}), ...ended(at) }, $unset: { activeKey: "" } });
     return result.modifiedCount;
+  }
+
+  /** Fix cycle 2: every job ever queued for one occurrence of a standing entry (any revision), for the tick's one-live-job rule. */
+  standingOccurrenceJobs(tenantId: string, standingId: string, occurrenceStart: string): Promise<Pick<CaptureJobDoc, "_id" | "state" | "claimedAt" | "source" | "standingKey">[]> {
+    return this.jobs.find({ tenantId, "source.standingId": standingId, "source.occurrenceStart": occurrenceStart },
+      { projection: { _id: 1, state: 1, claimedAt: 1, source: 1, standingKey: 1 } }).limit(100).toArray();
   }
 
   /** Worker side: atomically take the oldest DUE queued job of a served tenant (notBefore absent, or reached). */

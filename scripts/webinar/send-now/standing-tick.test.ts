@@ -10,7 +10,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CAPTURE_JOBS, CaptureJobQueue } from "../../../apps/api/src/join-rules/capture-job-queue.js";
-import { editStanding, StandingMeetingStore } from "../../../apps/api/src/standing-meetings/store.js";
+import { editStanding, StandingEditConflict, StandingMeetingStore } from "../../../apps/api/src/standing-meetings/store.js";
 import { parseTickArgs, runStandingTick, STANDING_EARLY_MS, STANDING_LEAD_MS } from "./standing-tick.js";
 
 type Db = ConstructorParameters<typeof CaptureJobQueue>[0];
@@ -55,7 +55,7 @@ test("inside the lead window: one job, notBefore = start - 2 min, until = end, s
   assert.equal(job?.notBefore, new Date(START - STANDING_EARLY_MS).toISOString());
   assert.equal(job?.until, new Date(END).toISOString());
   assert.equal(job?.actor, "standing");
-  assert.deepEqual(job?.source, { kind: "standing", standingId: entry._id, occurrenceStart: new Date(START).toISOString(), title: "TOC weekly group" });
+  assert.deepEqual(job?.source, { kind: "standing", standingId: entry._id, occurrenceStart: new Date(START).toISOString(), title: "TOC weekly group", rev: 0, linkRev: 0 });
   assert.equal(job?.standingKey, `${entry._id}:0:${new Date(START).toISOString()}`, "entry id, revision, occurrence start");
   assert.equal(job?.meetingUrl, LINK);
   assert.ok(!logs.join("\n").includes("abc-defg-hij") && !logs.join("\n").includes("secretcode"), logs.join("\n"));
@@ -172,4 +172,106 @@ test("fix cycle 1: tick race - an entry deleted or paused while its job was bein
     assert.ok(logs.some(l => l.includes(entry._id) && l.includes("changed while queuing")), logs.join("\n"));
     await store.remove("a", entry._id);
   }
+}));
+
+// ---- fix cycle 2 (re-review of 5943ae97): rev-aware cancel, compare-and-set edit, one live job per occurrence ----
+const NEW_LINK = { meetingUrl: "https://meet.google.com/xyz-abcd-efg?pwd=other", meetingKey: "meet:xyz-abcd-efg", platform: "meet" };
+type FullJob = JobRow & { until: string; source?: { rev?: number; linkRev?: number } };
+const liveJobs = async (db: Db) => ((await db.collection(CAPTURE_JOBS).find({ state: { $nin: ["cancelled", "completed", "failed"] } }).toArray()) as unknown as FullJob[]);
+/** The bot finished the job (what the queue worker's terminal writeProgress does to the row). */
+const finish = (db: Db, id: string) => db.collection(CAPTURE_JOBS).updateOne({ _id: id as never }, { $set: { state: "completed", meetingUrl: "" }, $unset: { activeKey: "" } });
+
+test("fix cycle 2: a tick injected at EVERY interleaving point of a material edit leaves exactly one queued job, at the new revision", { skip }, () => withDb(async ({ db, queue, store, tick }) => {
+  for (const point of ["before-get", "after-get", "after-update", "after-cancel"] as const) {
+    await db.collection(CAPTURE_JOBS).deleteMany({});
+    const entry = await store.create("a", fields, link);
+    await tick();
+    let fired = false;
+    const at = async (p: string) => { if (p === point && !fired) { fired = true; await tick(); } };
+    const s = Object.create(store) as StandingMeetingStore, q = Object.create(queue) as CaptureJobQueue;
+    s.get = async (t, id) => { await at("before-get"); const r = await store.get(t, id); await at("after-get"); return r; };
+    s.update = async (...a: Parameters<StandingMeetingStore["update"]>) => { const r = await store.update(...a); await at("after-update"); return r; };
+    q.cancelQueuedStanding = async (...a: Parameters<CaptureJobQueue["cancelQueuedStanding"]>) => { const r = await queue.cancelQueuedStanding(...a); await at("after-cancel"); return r; };
+    await editStanding({ store: s, queue: q }, "a", entry._id, { ...fields, lengthMinutes: 90 }, undefined);
+    assert.ok(fired, point);
+    await tick(); await tick();
+    const live = await liveJobs(db);
+    assert.equal(live.length, 1, `${point}: one live job (${(await jobsOf(db)).map(j => `${j.standingKey}=${j.state}`).join(" ")})`);
+    assert.equal(live[0]!.standingKey, `${entry._id}:1:${new Date(START).toISOString()}`, point);
+    assert.equal(live[0]!.until, new Date(START + 90 * 60_000).toISOString(), point);
+    await store.remove("a", entry._id);
+  }
+}));
+
+test("fix cycle 2: compare-and-set - a stale edit is re-judged against the row it replaces; the entry and the queued job agree", { skip }, () => withDb(async ({ db, queue, store, tick }) => {
+  // B reads the entry, then A's length change lands and is queued, then B writes the ORIGINAL fields back.
+  const entry = await store.create("a", fields, link);
+  await tick();
+  const b = Object.create(store) as StandingMeetingStore;
+  let raced = false;
+  b.get = async (t, id) => {
+    const stale = await store.get(t, id);
+    if (!raced) { raced = true; await editStanding({ store, queue }, "a", id, { ...fields, lengthMinutes: 90 }, undefined); await tick(); }
+    return stale;
+  };
+  await editStanding({ store: b, queue }, "a", entry._id, { ...fields }, undefined);
+  await tick();
+  const now = (await store.get("a", entry._id))!, live = await liveJobs(db);
+  assert.equal(now.lengthMinutes, 60, "B's write is the last one");
+  assert.equal(live.length, 1);
+  assert.equal(live[0]!.until, new Date(START + now.lengthMinutes * 60_000).toISOString(), "the queued job matches the entry");
+  assert.equal(live[0]!.standingKey, `${entry._id}:${now.rev}:${new Date(START).toISOString()}`);
+
+  // Two concurrent PUTs: whichever lands last, entry and job agree.
+  await store.remove("a", entry._id); await db.collection(CAPTURE_JOBS).deleteMany({});
+  const two = await store.create("a", fields, link);
+  await tick();
+  await Promise.all([90, 120].map(n => editStanding({ store, queue }, "a", two._id, { ...fields, lengthMinutes: n }, undefined)));
+  await tick();
+  const final = (await store.get("a", two._id))!, jobs = await liveJobs(db);
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0]!.until, new Date(START + final.lengthMinutes * 60_000).toISOString());
+  assert.equal(jobs[0]!.standingKey, `${two._id}:${final.rev}:${new Date(START).toISOString()}`);
+}));
+
+test("fix cycle 2: an edit that keeps losing the compare-and-set gives up with StandingEditConflict (router: 409)", { skip }, () => withDb(async ({ queue, store }) => {
+  const entry = await store.create("a", fields, link);
+  const s = Object.create(store) as StandingMeetingStore;
+  s.get = async (t, id) => { const r = await store.get(t, id); await store.update(t, id, {}, undefined, undefined, true); return r; };
+  await assert.rejects(editStanding({ store: s, queue }, "a", entry._id, { ...fields, lengthMinutes: 90 }, undefined), (e: Error) => e instanceof StandingEditConflict);
+  assert.equal((await store.get("a", entry._id))!.lengthMinutes, 60, "nothing written");
+}));
+
+test("fix cycle 2: claimed old job + link edit - no new job while it is live; once it ends, ONE job with the new link", { skip }, () => withDb(async ({ db, clock, queue, store, tick, logs }) => {
+  const entry = await store.create("a", fields, link);
+  await tick();
+  clock.t = START - 60_000;
+  const claimed = await queue.claimNext("owner-1", ["a"]);
+  assert.ok(claimed);
+  await editStanding({ store, queue }, "a", entry._id, {}, NEW_LINK);
+  assert.deepEqual((await tick()).created, [], "never two live jobs for one occurrence");
+  assert.ok(logs.some(l => l.includes(entry._id) && l.includes("still live")), logs.join("\n"));
+  await finish(db, claimed!._id);
+  clock.t = START + 5 * 60_000;
+  const r = await tick();
+  assert.equal(r.created.length, 1, "a corrected link gets a retry");
+  assert.equal((await liveJobs(db))[0]!.meetingUrl, NEW_LINK.meetingUrl);
+  assert.deepEqual((await tick()).created, []);
+}));
+
+test("fix cycle 2: the bot already attended (terminal job) + length or pause/resume edit - no re-join of that occurrence", { skip }, () => withDb(async ({ db, clock, queue, store, tick, logs }) => {
+  const entry = await store.create("a", fields, link);
+  await tick();
+  clock.t = START - 60_000;
+  const claimed = await queue.claimNext("owner-1", ["a"]);
+  await editStanding({ store, queue }, "a", entry._id, { ...fields, lengthMinutes: 90 }, undefined);
+  assert.deepEqual((await tick()).created, [], "claimed job still live");
+  await finish(db, claimed!._id);
+  clock.t = START + 20 * 60_000;
+  assert.deepEqual((await tick()).created, [], "same link: the bot already went to this occurrence");
+  await editStanding({ store, queue }, "a", entry._id, { enabled: false }, undefined);
+  await editStanding({ store, queue }, "a", entry._id, { enabled: true }, undefined);
+  assert.deepEqual((await tick()).created, []);
+  assert.ok(logs.some(l => l.includes(entry._id) && l.includes("already attended")), logs.join("\n"));
+  assert.equal((await liveJobs(db)).length, 0);
 }));

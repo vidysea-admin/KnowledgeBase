@@ -23,6 +23,7 @@ function failureText(error: unknown, doing: string): string {
   if (error instanceof ApiError) {
     if (error.status === 403) return "Only an admin (send-now scope) can manage standing meetings.";
     if (error.status === 503) return "Standing meetings are not available on this server.";
+    if (error.status === 409 && error.code === "standing_edit_conflict") return "Someone else changed this entry at the same moment. Reload the page and try again.";
     if (error.status === 409) return "This tenant already has the maximum of 50 standing meetings.";
     if (error.status === 400) return `Refused (400).${error.message && !/^HTTP \d+$/.test(error.message) ? ` Server said: ${error.message.slice(0, 200)}` : ""}`;
   }

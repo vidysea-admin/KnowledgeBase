@@ -11,6 +11,9 @@
  * length) and on every pause or resume. The tick's occurrence key carries it, so a corrected occurrence gets a fresh key
  * and a resumed entry gets its occurrence back, while an unchanged entry still never gets a second job. Such an edit
  * also cancels the entry's queued (unclaimed) job; a job already claimed is left to run (cancel it by hand).
+ * Fix cycle 2: the edit is compare-and-set on `rev`, cancels only OLDER-revision queued jobs, and a new link also bumps
+ * `linkRev`. The tick never queues a second live job for an occurrence, and after the bot attended it re-queues only for
+ * a new link (scripts/webinar/send-now/standing-tick.ts).
  */
 import { randomBytes } from "node:crypto";
 import type { Collection, Db } from "mongodb";
@@ -27,6 +30,8 @@ export interface StandingMeetingDoc extends StandingFields, StandingLink {
   _id: string; tenantId: string; createdAt: string; updatedAt: string; createdBy?: string; updatedBy?: string;
   /** Absent on rows written before fix cycle 1: read as 0. */
   rev?: number;
+  /** Fix cycle 2: grows only when the join link changes (absent: 0). A job the bot already went to is retried only for a new link. */
+  linkRev?: number;
 }
 export interface StandingMeetingView extends StandingFields {
   id: string; platform: string; linkHost: string; createdAt: string; updatedAt: string; nextStart?: string; nextEnd?: string;
@@ -63,11 +68,17 @@ export class StandingMeetingStore {
     await this.rows.insertOne(doc);
     return doc;
   }
-  /** Replaces the schedule fields; the link only when a new one is given. Null when the entry is not this tenant's. */
-  async update(tenantId: string, id: string, fields: Partial<StandingFields>, link: StandingLink | undefined, actor?: string, bumpRev = false): Promise<StandingMeetingDoc | null> {
+  /**
+   * Replaces the schedule fields; the link only when a new one is given. Null when the entry is not this tenant's, or
+   * (fix cycle 2) when `opts.expectRev` is given and the row's revision is no longer that one (compare-and-set).
+   */
+  async update(tenantId: string, id: string, fields: Partial<StandingFields>, link: StandingLink | undefined, actor?: string, bumpRev = false,
+    opts: { expectRev?: number; bumpLinkRev?: boolean } = {}): Promise<StandingMeetingDoc | null> {
     if (!STANDING_ID.test(id)) return null;
-    return this.rows.findOneAndUpdate({ _id: id, tenantId },
-      { $set: { ...fields, ...(link ?? {}), updatedAt: this.now().toISOString(), ...(actor ? { updatedBy: actor } : {}) }, ...(bumpRev ? { $inc: { rev: 1 } } : {}) },
+    const inc = { ...(bumpRev ? { rev: 1 } : {}), ...(opts.bumpLinkRev ? { linkRev: 1 } : {}) };
+    const cas = opts.expectRev === undefined ? {} : opts.expectRev === 0 ? { $or: [{ rev: 0 }, { rev: { $exists: false } }] } : { rev: opts.expectRev };
+    return this.rows.findOneAndUpdate({ _id: id, tenantId, ...cas },
+      { $set: { ...fields, ...(link ?? {}), updatedAt: this.now().toISOString(), ...(actor ? { updatedBy: actor } : {}) }, ...(Object.keys(inc).length ? { $inc: inc } : {}) },
       { returnDocument: "after" });
   }
   async remove(tenantId: string, id: string): Promise<boolean> {
@@ -90,15 +101,31 @@ export function materialChange(doc: StandingMeetingDoc, fields: Partial<Standing
     (fields.enabled !== undefined && fields.enabled !== doc.enabled);
 }
 
-/** The one edit path (PUT, pause, resume): a material change bumps `rev` and takes back the queued occurrence. Null when not this tenant's. */
+/** Fix cycle 2: the entry kept changing under an edit (lost the compare-and-set twice). The router answers 409. */
+export class StandingEditConflict extends Error { readonly code = "standing_edit_conflict"; constructor() { super("standing meeting changed during the edit"); } }
+
+/**
+ * The one edit path (PUT, pause, resume). Null when not this tenant's.
+ * Fix cycle 2: materiality is judged against the row actually replaced: the write is filtered on the revision that was
+ * read (compare-and-set) and re-judged once on a mismatch; a second mismatch throws StandingEditConflict. A material
+ * change bumps `rev` (and `linkRev` for a new link) FIRST, then cancels only the queued jobs of OLDER revisions, so a
+ * tick that queues the corrected occurrence between the two steps keeps its job (the tick also cancels older-revision
+ * jobs itself and re-reads the entry after queuing).
+ */
 export async function editStanding(deps: Pick<StandingMeetingsDepsValue, "store" | "queue">, tenantId: string, id: string,
   fields: Partial<StandingFields>, link: StandingLink | undefined, actor?: string): Promise<StandingMeetingDoc | null> {
-  const before = await deps.store.get(tenantId, id);
-  if (!before) return null;
-  const material = materialChange(before, fields, link);
-  const doc = await deps.store.update(tenantId, id, fields, link, actor, material);
-  if (doc && material) await deps.queue.cancelQueuedStanding(tenantId, id, actor);
-  return doc;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const before = await deps.store.get(tenantId, id);
+    if (!before) return null;
+    const material = materialChange(before, fields, link);
+    const linkChanged = link !== undefined && link.meetingUrl !== before.meetingUrl;
+    const doc = await deps.store.update(tenantId, id, fields, link, actor, material, { expectRev: before.rev ?? 0, bumpLinkRev: linkChanged });
+    if (!doc) continue;   // gone, or the revision moved under us: read again
+    if (material) await deps.queue.cancelQueuedStanding(tenantId, id, actor, doc.rev ?? 0);
+    return doc;
+  }
+  if (!await deps.store.get(tenantId, id)) return null;
+  throw new StandingEditConflict();
 }
 
 export interface StandingMeetingsDepsValue {
