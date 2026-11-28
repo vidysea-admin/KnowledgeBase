@@ -56,6 +56,8 @@ case "$sub" in
   describe) f="$(obj "$a1")"; [ -f "$f" ] || missing "$a1"; gen_of "$f" ;;
   cat) f="$(obj "$a1")"; [ -f "$f" ] || missing "$a1"; cat "$f" ;;
   rm) f="$(obj "$a1")"; [ -f "$f" ] || missing "$a1"
+      echo "stub rm $(basename "$f") actual-gen=$(gen_of "$f") match=\${match:-none}" >> "$STUB_LOG"
+      if [ -n "\${STUB_FAIL_RM:-}" ]; then echo "ERROR: (gcloud.storage) HTTPError 503: backend error" >&2; exit 1; fi
       if [ -n "$match" ] && [ "$match" != "$(gen_of "$f")" ]; then precond; fi
       rm -f "$f" "$f.gen" ;;
   cp)
@@ -73,7 +75,12 @@ case "$sub" in
          f="$(obj "$a2")"
          if [ -n "$match" ] && [ "$match" != "$(gen_of "$f")" ]; then precond; fi
          mkdir -p "$(dirname "$f")"; cp "$a1" "$f.tmp"; mv "$f.tmp" "$f"; g="$(next_gen)"; echo "$g" > "$f.gen"
-         case "$f" in */state.tar.gz) cp "$f" "$f.hist-$g" ;; esac ;;
+         case "$f" in */state.tar.gz) cp "$f" "$f.hist-$g"
+           if [ -n "\${STUB_STEAL_AFTER_UPLOAD:-}" ]; then   # another instance takes the lease right after the final upload
+             printf 'holder=intruder
+expires=%s
+' "$(( $(date +%s) + 3600 ))" > "$R/testbucket/recorder/lease"; echo 99999 > "$R/testbucket/recorder/lease.gen"
+           fi ;; esac ;;
     esac ;;
   *) echo "stub gcloud: unsupported subcommand $sub" >&2; exit 2 ;;
 esac
@@ -105,7 +112,9 @@ mode="\${STUB_NODE_MODE:-exit}"
 if [ "$mode" = ignore-term ]; then
   trap 'echo "node ignoring TERM" >> "$STUB_LOG"' TERM
 else
-  trap 'echo "node got TERM" >> "$STUB_LOG"; if [ -n "\${STUB_HANG_ON_TERM:-}" ]; then : > "$S/hang-gcloud"; fi; [ -n "$SP" ] && kill "$SP" 2>/dev/null; rmdir "$S/running" 2>/dev/null; exit 143' TERM
+  trap 'echo "node got TERM" >> "$STUB_LOG"; if [ -n "\${STUB_STEAL_ON_TERM:-}" ]; then printf "holder=intruder
+expires=%s
+" "$(( $(date +%s) + 3600 ))" > "$STUB_BUCKET_DIR/testbucket/recorder/lease"; echo 99999 > "$STUB_BUCKET_DIR/testbucket/recorder/lease.gen"; fi; if [ -n "\${STUB_HANG_ON_TERM:-}" ]; then : > "$S/hang-gcloud"; fi; [ -n "$SP" ] && kill "$SP" 2>/dev/null; rmdir "$S/running" 2>/dev/null; exit 143' TERM
 fi
 : > "$S/ready"
 if [ -n "\${STUB_GRANDCHILD:-}" ]; then   # a process the pipeline starts (as Chrome is started) that ignores SIGTERM
@@ -581,6 +590,12 @@ test('B4-C7 attendance loop: one tick per interval, never --watch, ticks never o
     assert.ok(!log.some((l) => /--watch/.test(l)), 'never --watch');
     assert.ok(!log.some((l) => l.startsWith('OVERLAP')), 'ticks never overlap');
     assert.match(r.out, /tick failed \(exit 3\)/, 'the failing tick is logged with its exit code');
+    // D-265 W4 deploy script reads these: a start marker before each tick, mirrored by the finish line
+    const marks = r.out.split(/\r?\n/).filter((l) => /^\[bot-state\] attendance tick (started|finished \(exit 0\))$/.test(l));
+    assert.ok(marks.length >= 2, `both markers appear: ${marks.join(' | ')}`);
+    assert.equal(marks[0], '[bot-state] attendance tick started', 'the first marker is the start of the first tick');
+    assert.equal(marks[1], '[bot-state] attendance tick finished (exit 0)', 'and the finish line of that tick follows it');
+    assert.ok((r.out.match(/attendance tick started/g) ?? []).length >= ticks.length - 1, 'one start marker per tick');
     const startsAfterFail = ticks.length >= 3;
     assert.ok(startsAfterFail, 'the loop continued after the failing tick');
     const rec = calls(w, /recordings\/rec-1\.webm/);
@@ -1107,4 +1122,84 @@ test('healthcheck: healthy in every run-mode shape (exec pipeline, queue loop, c
     assert.equal(run(['Xvfb :99'], {BOT_MODE: 'doctor'}), 0, 'doctor mode: display only');
     assert.equal(run([tini, '/bin/sh /usr/local/bin/bot-entrypoint'], {LKB_BOT_PROFILE_DIR: posix(join(dir, 'missing'))}), 1, 'profile dir missing');
   } finally { rmSync(dir, {recursive: true, force: true}); }
+});
+
+// ---- D-265 W3: release the bucket lease on shutdown so a redeployed instance starts at once -------------------------------
+// The stub gcloud logs "stub rm <object> actual-gen=<generation in the bucket> match=<precondition sent>" for every rm.
+const rmLines = (w, obj) => w.log().filter((l) => l.startsWith(`stub rm ${obj} `));
+const leaseReadsAfter = (w, i) => w.log().slice(i + 1).filter((l) => /^gcloud storage (objects describe|cat) gs:\/\/testbucket\/recorder\/lease( |$)/.test(l));
+
+test('D-265 W3 (a) SIGTERM: after the final state upload the lease is deleted with the generation precondition of the lease this instance holds, in one call', T, () => {
+  const w = world();
+  try {
+    const r = w.runWithTerm(w.bucketEnv({STUB_NODE_MODE: 'hang', LKB_LEASE_TTL_S: '60', LKB_SHUTDOWN_BUDGET_S: '30'}));   // wide budget: a loaded machine must not decide this test
+    assert.equal(r.status, 143, r.out);
+    const log = w.log();
+    const iUp = log.findLastIndex((l) => /^gcloud storage cp \S+ gs:\/\/testbucket\/recorder\/state\.tar\.gz/.test(l));
+    assert.ok(iUp >= 0, 'a final state upload happened');
+    const rms = rmLines(w, 'lease');
+    assert.equal(rms.length, 1, `one delete of the lease: ${rms}`);
+    const m = /actual-gen=(\d+) match=(\d+)$/.exec(rms[0]);
+    assert.ok(m && m[1] === m[2] && m[1] !== '0', `the precondition is the generation the lease had: ${rms[0]}`);
+    assert.ok(log.indexOf(rms[0]) > iUp, 'the delete comes after the final upload');
+    assert.ok(log.some((l) => /^gcloud storage rm gs:\/\/testbucket\/recorder\/lease --if-generation-match=\d+$/.test(l)), 'the delete is conditional');
+    assert.equal(leaseReadsAfter(w, iUp).length, 0, 'no lease re-read after the upload: the generation the snapshot saw is reused');
+    assert.equal(existsSync(w.bucketFile('lease')), false, 'lease released');
+    assert.match(r.out, /lease released/);
+  } finally { w.cleanup(); }
+});
+
+test('D-265 W3 (a2) a slow final snapshot cannot use up the budget the release needs: the lease is still released inside the shutdown budget', T, () => {
+  const w = world();
+  try {
+    const r = w.runWithTerm(w.bucketEnv({STUB_NODE_MODE: 'hang', STUB_HANG_MATCH: 'gs://testbucket/recorder/state.tar.gz', LKB_STOP_WAIT_S: '1',
+      LKB_SHUTDOWN_BUDGET_S: '6', LKB_GCLOUD_TIMEOUT_S: '60', LKB_LEASE_TTL_S: '60'}), {timeout: 80000});
+    assert.equal(r.status, 143, r.out);
+    assert.ok(r.ms < 12000, `the shutdown ended in ${r.ms} ms`);
+    assert.equal(existsSync(w.bucketFile('lease')), false, `the lease is released although the snapshot hung: ${r.out}`);
+    assert.equal(rmLines(w, 'lease').length, 1);
+  } finally { w.cleanup(); }
+});
+
+test('D-265 W3 (b) another holder took the lease: nothing of theirs is deleted (taken before the snapshot, and taken after the final upload)', T, () => {
+  for (const [label, env] of [['before the snapshot', {STUB_STEAL_ON_TERM: '1'}], ['after the final upload', {STUB_STEAL_AFTER_UPLOAD: '1'}]]) {
+    const w = world();
+    try {
+      const r = w.runWithTerm(w.bucketEnv({STUB_NODE_MODE: 'hang', LKB_LEASE_TTL_S: '60', LKB_SHUTDOWN_BUDGET_S: '30', ...env}));
+      assert.equal(r.status, 143, `${label}: ${r.out}`);
+      assert.equal(existsSync(w.bucketFile('lease')), true, `${label}: the other holder lease is still there`);
+      assert.match(readFileSync(w.bucketFile('lease'), 'utf8'), /^holder=intruder/, `${label}: and unchanged`);
+      assert.equal(readFileSync(w.bucketFile('lease') + '.gen', 'utf8').trim(), '99999', `${label}: same generation`);
+      assert.match(r.out, /lease no longer ours; left in place/, label);
+      for (const l of rmLines(w, 'lease')) {   // a delete may be attempted with a stale generation; the bucket refuses it
+        const m = /actual-gen=(\d+) match=(\d+)$/.exec(l);
+        assert.ok(m && m[1] !== m[2], `${label}: a delete of the lease only with a precondition that does not match the intruder: ${l}`);
+      }
+      assert.ok(rmLines(w, 'lease').length <= 1, `${label}: at most the one stale attempt`);
+    } finally { w.cleanup(); }
+  }
+});
+
+test('D-265 W3 (c) a failed release is logged and changes no exit status: SIGTERM still exits 143, a clean pipeline end still exits 0, the lease is left to expire', T, () => {
+  for (const [label, run, want] of [['SIGTERM', (w, env) => w.runWithTerm(env), 143], ['normal end', (w, env) => w.run(env), 0]]) {
+    const w = world();
+    try {
+      const r = run(w, w.bucketEnv({STUB_FAIL_RM: '1', LKB_LEASE_TTL_S: '60', LKB_SHUTDOWN_BUDGET_S: '30', ...(label === 'SIGTERM' ? {STUB_NODE_MODE: 'hang'} : {STUB_NODE_SLEEP: '1'})}));
+      assert.equal(r.status, want, `${label}: ${r.out}`);
+      assert.match(r.out, /lease release failed \(it will expire\)/, label);
+      assert.equal(existsSync(w.bucketFile('lease')), true, `${label}: the lease is still in the bucket`);
+      assert.equal(rmLines(w, 'lease').length, 1, `${label}: one attempt, no retry loop`);
+    } finally { w.cleanup(); }
+  }
+});
+
+test('D-265 W3 invariant: no state restore without the lease (a lease held elsewhere stops the start before any state download)', T, () => {
+  const w = world();
+  try {
+    w.seed('lease', Buffer.from(`holder=other\nexpires=${Math.floor(Date.now() / 1000) + 3600}\n`), 7); w.seed('state.tar.gz', stateTar());
+    const r = w.run(w.bucketEnv());
+    assert.equal(r.status, 75, r.out);
+    assert.equal(stateDownloads(w).length, 0, 'no restore');
+    assert.equal(rmLines(w, 'lease').length, 0, 'and the other holder lease is not deleted');
+  } finally { w.cleanup(); }
 });

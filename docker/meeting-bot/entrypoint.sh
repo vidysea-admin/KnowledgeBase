@@ -21,6 +21,9 @@
 #   LKB_STOP_WAIT_S         whole seconds the pipeline (and each helper) gets to exit after SIGTERM, then SIGKILL (default 3)
 #   LKB_GCLOUD_TIMEOUT_S    bound on every single bucket call (default 120)
 #   LKB_SHUTDOWN_BUDGET_S   after SIGTERM, all bucket calls together must end within LKB_STOP_WAIT_S plus this (default 5)
+#   LKB_LEASE_RELEASE_S     the last seconds of that shutdown window are kept for deleting the lease (D-265 W3), so a slow final
+#                           snapshot cannot starve the release and make a redeployed instance exit 75 until the lease expires
+#                           (default half of LKB_SHUTDOWN_BUDGET_S, at most 3; never more than the budget)
 #   LKB_ATTENDANCE_ACCOUNT  attendance account (run mode)             LKB_ATTENDANCE_INTERVAL_S (default 300, POLL_MS)
 #   LKB_SEND_NOW_QUEUE=1    run mode: between attendance ticks (or alone), take ONE hosted "send bot now" job from
 #                           capture_jobs (scripts/webinar/send-now/queue-worker.ts; needs MONGODB_URL, MONGODB_DB), wait for one
@@ -84,6 +87,9 @@ LEASE_RENEW_S="${LKB_LEASE_RENEW_S:-30}"
 STOP_WAIT="${LKB_STOP_WAIT_S:-3}"; case "$STOP_WAIT" in ''|*[!0-9]*) STOP_WAIT=3 ;; esac
 GC_TIMEOUT="${LKB_GCLOUD_TIMEOUT_S:-120}"; case "$GC_TIMEOUT" in ''|*[!0-9]*|0) GC_TIMEOUT=120 ;; esac
 SHUT_BUDGET="${LKB_SHUTDOWN_BUDGET_S:-5}"; case "$SHUT_BUDGET" in ''|*[!0-9]*) SHUT_BUDGET=5 ;; esac
+RELEASE_RESERVE="${LKB_LEASE_RELEASE_S:-}"
+case "$RELEASE_RESERVE" in ''|*[!0-9]*) RELEASE_RESERVE=$(( SHUT_BUDGET / 2 )); [ "$RELEASE_RESERVE" -le 3 ] || RELEASE_RESERVE=3 ;; esac
+[ "$RELEASE_RESERVE" -le "$SHUT_BUDGET" ] || RELEASE_RESERVE="$SHUT_BUDGET"
 PROOF_TIMEOUT="${LKB_PROOF_TIMEOUT_S:-300}"; case "$PROOF_TIMEOUT" in ''|*[!0-9]*|0) PROOF_TIMEOUT=300 ;; esac
 PROOF_MARKER="$RELEASE_DIR/live-proof.json"; PROOF_SIDECAR="$RELEASE_DIR/live-proof.sha256"; PROOF_ROOT="$(pwd -P)"
 ATTENDANCE_ACCOUNT=""; [ "$MODE" = "run" ] && ATTENDANCE_ACCOUNT="${LKB_ATTENDANCE_ACCOUNT:-}"
@@ -182,6 +188,8 @@ fi
 STAGE=""; CHILD=""; CHILD_PG=""; WATCH_PID=""; RENEW_PID=""; SNAP_PID=""; NAP_PID=""; SHUT_DEADLINE=0
 PHASE=pre; STOPPING=0; SIGS=0; CHILD_RC=0; HAVE_LEASE=0; HOLDER=""
 LEASE_GEN=""; LEASE_HOLDER=""; LEASE_EXPIRES=0
+LEASE_OURS_GEN=""   # generation of the lease object when it last read as ours (set by lease_held, cleared when the helpers stop)
+GC_RESERVE=0        # seconds of the shutdown window that ordinary bucket calls must leave free for the lease release
 LT=main   # LT names the scratch files of the process that calls the lease helpers (main, renew, snap)
 STATE_URL="gs://$BUCKET/$PREFIX/state.tar.gz"; STATE_PREV_URL="gs://$BUCKET/$PREFIX/state.prev.tar.gz"; LEASE_URL="gs://$BUCKET/$PREFIX/lease"
 log() { echo "[bot-state] $*"; }
@@ -198,11 +206,11 @@ is_absent() {  # $1 stderr file of a failed gcloud call: was the object simply m
 # call cannot use up the shutdown. The call runs in the background so a trapped signal never leaves it orphaned, and its
 # pid is kept in a file so stop_helpers can end a call that a helper is stuck in.
 gc() {
-  t="$GC_TIMEOUT"
+  t="$GC_TIMEOUT"; cut=0
   if [ "$SHUT_DEADLINE" -gt 0 ]; then
-    left=$(( SHUT_DEADLINE - $(date +%s) ))
+    left=$(( SHUT_DEADLINE - $(date +%s) - GC_RESERVE ))
     if [ "$left" -le 0 ]; then echo "skipped" >>"$STAGE/skipped"; return 124; fi
-    if [ "$left" -lt "$t" ]; then t="$left"; fi
+    if [ "$left" -lt "$t" ]; then t="$left"; cut=1; fi
   fi
   timeout -k 2 "$t" gcloud "$@" &
   gcp=$!
@@ -214,6 +222,8 @@ gc() {
     break
   done
   rm -f "$STAGE/gc-$LT.pid"
+  # a call that the shutdown window (not its own bound) ended counts as budget used up, like a skipped one
+  if [ "$cut" = 1 ] && { [ "$grc" -eq 124 ] || [ "$grc" -eq 137 ]; }; then echo "cut" >>"$STAGE/skipped"; fi
   return "$grc"
 }
 
@@ -275,16 +285,29 @@ lease_renew() {  # 0 renewed; 1 lost; 2 could not tell
   prc=0; lease_put "$LEASE_GEN" || prc=$?
   case "$prc" in 0) return 0 ;; 1) return 1 ;; *) return 2 ;; esac
 }
-lease_held() {  # snapshots and uploads only while this is true
+lease_held() {  # snapshots and uploads only while this is true; on success remembers the generation that read as ours
+  LEASE_OURS_GEN=""
   if [ -e "$STAGE/lease-lost" ]; then return 1; fi
   rc=0; lease_read || rc=$?
   if [ "$rc" -ne 0 ]; then return 1; fi
   if [ "$LEASE_HOLDER" != "$HOLDER" ]; then return 1; fi
-  [ "$LEASE_EXPIRES" -gt "$(date +%s)" ]
+  [ "$LEASE_EXPIRES" -gt "$(date +%s)" ] || return 1
+  LEASE_OURS_GEN="$LEASE_GEN"
+  return 0
 }
-lease_release() {  # deletes the lease only if this instance still holds it
+lease_release() {  # deletes the lease only if this instance still holds it (D-265 W3)
   if [ "$HAVE_LEASE" != 1 ]; then return 0; fi
   HAVE_LEASE=0
+  GC_RESERVE=0   # the release may use the window the other bucket calls left free
+  # Fast path: the helpers are stopped and the last lease_held saw the lease as ours at LEASE_OURS_GEN, so one delete with that
+  # generation as precondition is enough, and it can never remove a lease that has been written by anyone since.
+  if [ -n "$LEASE_OURS_GEN" ]; then
+    og="$LEASE_OURS_GEN"; LEASE_OURS_GEN=""
+    if gc storage rm "$LEASE_URL" "--if-generation-match=$og" >"$STAGE/l-$LT.out" 2>&1; then log "lease released"; return 0; fi
+    if is_absent "$STAGE/l-$LT.out"; then log "lease already gone"; return 0; fi
+    if ! grep -Eqi '412|precondition' "$STAGE/l-$LT.out"; then log "lease release failed (it will expire)"; return 0; fi
+    # the lease changed since it was read: look again (it may be someone else's now)
+  fi
   rc=0; lease_read || rc=$?
   if [ "$rc" -eq 0 ] && [ "$LEASE_HOLDER" = "$HOLDER" ]; then
     if gc storage rm "$LEASE_URL" "--if-generation-match=$LEASE_GEN" >"$STAGE/l-$LT.out" 2>&1; then log "lease released"; else log "lease release failed (it will expire)"; fi
@@ -634,6 +657,7 @@ on_term() {
   if [ "$STOPPING" = 1 ]; then return 0; fi   # a second SIGTERM changes nothing (no second final snapshot)
   STOPPING=1
   SHUT_DEADLINE=$(( $(date +%s) + STOP_WAIT + SHUT_BUDGET ))   # every bucket call from here on ends by this time
+  GC_RESERVE="$RELEASE_RESERVE"   # ... except the lease release, which also gets the last RELEASE_RESERVE seconds (D-265 W3)
   if [ "$PHASE" = pre ]; then exit 143; fi
   if [ -n "$NAP_PID" ]; then kill "$NAP_PID" 2>/dev/null || true; fi
   if [ -n "$CHILD" ]; then signal_child TERM; start_watchdog; fi
@@ -736,6 +760,7 @@ stop_helpers() {  # an upload already under way may finish, for at most STOP_WAI
     wait "$p" 2>/dev/null || true
   done
   RENEW_PID=""; SNAP_PID=""
+  LEASE_OURS_GEN=""   # the renewer may have rewritten the lease since the last read
   stop_watchdog
   return 0
 }
@@ -870,6 +895,7 @@ last_rc=0
 while [ "$STOPPING" = 0 ]; do
   tick_start=$(date +%s)
   if [ -n "$ATTENDANCE_ACCOUNT" ]; then
+    log "attendance tick started"
     start_child node scripts/webinar/run-pipeline.mjs --run --calendar-attendance-account "$ATTENDANCE_ACCOUNT"
     wait_child
     last_rc="$CHILD_RC"
