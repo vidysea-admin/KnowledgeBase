@@ -152,3 +152,47 @@ test("no standing deps injected: a scoped caller gets 503, a member 403", { skip
   assert.equal((await call("admin-a", "POST", BASE, entry)).status, 503);
   assert.equal((await call("member-a", "GET", BASE)).status, 403);
 }, false));
+
+/** Queues the entry's 19:00 IST occurrence as the tick would, so an edit has something to take back. */
+async function queueOccurrence(db: Db, clock: { t: number }, id: string, rev = 0) {
+  const queue = new CaptureJobQueue(db, () => new Date(clock.t)); await queue.ensureIndexes();
+  return queue.create("tenant-a", { meetingUrl: LINK, meetingKey: "meet:abc-defg-hij", platform: "meet" }, "2026-12-01T14:30:00.000Z",
+    { source: { kind: "standing", standingId: id, occurrenceStart: "2026-12-01T13:30:00.000Z", title: "t" }, standingKey: `${id}:${rev}:2026-12-01T13:30:00.000Z`, actor: "standing", notBefore: "2026-12-01T13:28:00.000Z" });
+}
+const stateOf = async (db: Db, jobId: string) => (await db.collection(CAPTURE_JOBS).findOne({ _id: jobId as never }))?.state;
+const revOf = async (db: Db, id: string) => (await db.collection(STANDING_MEETINGS).findOne({ _id: id as never }))?.rev ?? 0;
+
+test("fix cycle 1: a PUT that changes link, time, weekdays, zone, length or turns it off cancels the queued occurrence and bumps rev", { skip }, () => serve(async ({ call, db, clock }) => {
+  const changes: Record<string, unknown>[] = [
+    { meetingUrl: "https://meet.google.com/xyz-abcd-efg" }, { time: "23:00" }, { weekdays: [2] }, { timeZone: "UTC" }, { lengthMinutes: 90 }, { enabled: false },
+  ];
+  for (const change of changes) {
+    const a = (await call("admin-a", "POST", BASE, entry)).json;
+    const job = await queueOccurrence(db, clock, a.id);
+    const r = await call("admin-a", "PUT", `${BASE}/${a.id}`, { ...entry, ...change });
+    assert.equal(r.status, 200, JSON.stringify(change)); noLeak(r.json);
+    assert.equal(await stateOf(db, job._id), "cancelled", JSON.stringify(change));
+    assert.equal(await revOf(db, a.id), 1, JSON.stringify(change));
+    await call("admin-a", "DELETE", `${BASE}/${a.id}`);
+  }
+}));
+
+test("fix cycle 1: an unchanged PUT, or a title-only PUT, keeps the queued occurrence and the revision", { skip }, () => serve(async ({ call, db, clock }) => {
+  const a = (await call("admin-a", "POST", BASE, entry)).json;
+  const job = await queueOccurrence(db, clock, a.id);
+  assert.equal((await call("admin-a", "PUT", `${BASE}/${a.id}`, entry)).status, 200);
+  const { meetingUrl: _drop, ...noLink } = entry;
+  assert.equal((await call("admin-a", "PUT", `${BASE}/${a.id}`, { ...noLink, title: "Renamed", weekdays: [4, 2] })).status, 200);
+  assert.equal(await stateOf(db, job._id), "queued");
+  assert.equal(await revOf(db, a.id), 0);
+}));
+
+test("fix cycle 1: pause and resume each bump rev (resume inside the lead window gives the occurrence back to the tick)", { skip }, () => serve(async ({ call, db }) => {
+  const a = (await call("admin-a", "POST", BASE, entry)).json;
+  await call("admin-a", "POST", `${BASE}/${a.id}/pause`, {});
+  assert.equal(await revOf(db, a.id), 1);
+  await call("admin-a", "POST", `${BASE}/${a.id}/resume`, {});
+  assert.equal(await revOf(db, a.id), 2);
+  await call("admin-a", "POST", `${BASE}/${a.id}/resume`, {});
+  assert.equal(await revOf(db, a.id), 2, "resuming an entry that is already on changes nothing");
+}));

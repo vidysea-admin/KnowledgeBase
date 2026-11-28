@@ -7,6 +7,10 @@
  * stored as given (the bot needs it to join) and never leaves this module except to the standing tick
  * (scripts/webinar/send-now/standing-tick.ts); `publicView` is the only shape an API response carries (B10: links can
  * carry passcodes, so a response shows the platform and the link's host only).
+ * Revision (fix cycle 1): `rev` grows on every edit that changes WHEN or WHERE the bot goes (link, weekdays, time, zone,
+ * length) and on every pause or resume. The tick's occurrence key carries it, so a corrected occurrence gets a fresh key
+ * and a resumed entry gets its occurrence back, while an unchanged entry still never gets a second job. Such an edit
+ * also cancels the entry's queued (unclaimed) job; a job already claimed is left to run (cancel it by hand).
  */
 import { randomBytes } from "node:crypto";
 import type { Collection, Db } from "mongodb";
@@ -21,6 +25,8 @@ export interface StandingFields { title: string; weekdays: number[]; time: strin
 export interface StandingLink { meetingUrl: string; meetingKey: string; platform: string }
 export interface StandingMeetingDoc extends StandingFields, StandingLink {
   _id: string; tenantId: string; createdAt: string; updatedAt: string; createdBy?: string; updatedBy?: string;
+  /** Absent on rows written before fix cycle 1: read as 0. */
+  rev?: number;
 }
 export interface StandingMeetingView extends StandingFields {
   id: string; platform: string; linkHost: string; createdAt: string; updatedAt: string; nextStart?: string; nextEnd?: string;
@@ -58,10 +64,11 @@ export class StandingMeetingStore {
     return doc;
   }
   /** Replaces the schedule fields; the link only when a new one is given. Null when the entry is not this tenant's. */
-  async update(tenantId: string, id: string, fields: Partial<StandingFields>, link: StandingLink | undefined, actor?: string): Promise<StandingMeetingDoc | null> {
+  async update(tenantId: string, id: string, fields: Partial<StandingFields>, link: StandingLink | undefined, actor?: string, bumpRev = false): Promise<StandingMeetingDoc | null> {
     if (!STANDING_ID.test(id)) return null;
     return this.rows.findOneAndUpdate({ _id: id, tenantId },
-      { $set: { ...fields, ...(link ?? {}), updatedAt: this.now().toISOString(), ...(actor ? { updatedBy: actor } : {}) } }, { returnDocument: "after" });
+      { $set: { ...fields, ...(link ?? {}), updatedAt: this.now().toISOString(), ...(actor ? { updatedBy: actor } : {}) }, ...(bumpRev ? { $inc: { rev: 1 } } : {}) },
+      { returnDocument: "after" });
   }
   async remove(tenantId: string, id: string): Promise<boolean> {
     if (!STANDING_ID.test(id)) return false;
@@ -71,6 +78,27 @@ export class StandingMeetingStore {
   listEnabled(tenants: readonly string[]): Promise<StandingMeetingDoc[]> {
     return this.rows.find({ enabled: true, tenantId: { $in: [...tenants] } }).limit(MAX_STANDING_PER_TENANT * Math.max(1, tenants.length)).toArray();
   }
+}
+
+/** True when the edit changes when or where the bot goes, or switches the entry on or off. A title alone is not. */
+export function materialChange(doc: StandingMeetingDoc, fields: Partial<StandingFields>, link: StandingLink | undefined): boolean {
+  const days = (v: readonly number[]) => [...v].sort((a, b) => a - b).join(",");
+  return (link !== undefined && link.meetingUrl !== doc.meetingUrl) ||
+    (fields.time !== undefined && fields.time !== doc.time) || (fields.timeZone !== undefined && fields.timeZone !== doc.timeZone) ||
+    (fields.lengthMinutes !== undefined && fields.lengthMinutes !== doc.lengthMinutes) ||
+    (fields.weekdays !== undefined && days(fields.weekdays) !== days(doc.weekdays)) ||
+    (fields.enabled !== undefined && fields.enabled !== doc.enabled);
+}
+
+/** The one edit path (PUT, pause, resume): a material change bumps `rev` and takes back the queued occurrence. Null when not this tenant's. */
+export async function editStanding(deps: Pick<StandingMeetingsDepsValue, "store" | "queue">, tenantId: string, id: string,
+  fields: Partial<StandingFields>, link: StandingLink | undefined, actor?: string): Promise<StandingMeetingDoc | null> {
+  const before = await deps.store.get(tenantId, id);
+  if (!before) return null;
+  const material = materialChange(before, fields, link);
+  const doc = await deps.store.update(tenantId, id, fields, link, actor, material);
+  if (doc && material) await deps.queue.cancelQueuedStanding(tenantId, id, actor);
+  return doc;
 }
 
 export interface StandingMeetingsDepsValue {

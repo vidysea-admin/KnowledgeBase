@@ -4,20 +4,24 @@
  *
  *   GET    /calendar/standing-meetings               200 { meetings: StandingMeetingView[] }
  *   POST   /calendar/standing-meetings               201 view   body { title, meetingUrl, weekdays, time, timeZone, lengthMinutes, enabled? }
- *   PUT    /calendar/standing-meetings/:id           200 view   same body; meetingUrl optional (absent keeps the stored link)
- *   POST   /calendar/standing-meetings/:id/pause     200 view   (also cancels the entry's queued, unclaimed occurrence)
- *   POST   /calendar/standing-meetings/:id/resume    200 view
+ *   PUT    /calendar/standing-meetings/:id           200 view   same body; meetingUrl optional (absent keeps the stored link).
+ *                                                              A change of link/weekdays/time/zone/length, or enabled:false, cancels the
+ *                                                              queued occurrence and bumps rev so the tick queues the corrected one.
+ *   POST   /calendar/standing-meetings/:id/pause     200 view   (cancels the queued, unclaimed occurrence; bumps rev)
+ *   POST   /calendar/standing-meetings/:id/resume    200 view   (bumps rev: an occurrence inside the lead window is queued again)
  *   DELETE /calendar/standing-meetings/:id           200 { id, deleted: true }   (also cancels the entry's queued occurrence)
  *   400 bad body   403 scope / tenant not served   404 not this tenant's entry   409 50 entries already   503 store unavailable
  *
  * The link is checked by the SAME rules as hosted send-now (checkHostedLink) and re-checked by the bot's planSendNow
  * before it joins. No response carries the link (B10): platform and host only. Messages never echo the link.
+ * Known, accepted: the 50-entry cap is count-then-insert, so concurrent POSTs from one tenant can overshoot it by the
+ * number of requests in flight (a soft limit; no unique counter is kept for it).
  */
 import { Router, type Request, type Response } from "express";
 import { actorId, requireScope } from "../auth.js";
 import { checkHostedLink } from "../join-rules/send-now-queue.js";
 import { isValidTimeZone } from "./occurrence.js";
-import { MAX_STANDING_PER_TENANT, STANDING_ID, publicView, type StandingFields, type StandingLink, type StandingMeetingsDepsValue } from "./store.js";
+import { MAX_STANDING_PER_TENANT, STANDING_ID, editStanding, publicView, type StandingFields, type StandingLink, type StandingMeetingsDepsValue } from "./store.js";
 
 export type StandingMeetingsDeps = StandingMeetingsDepsValue;
 export const STANDING_SCOPE = "send-now";
@@ -104,7 +108,7 @@ export function createStandingMeetingsRouter(deps: StandingMeetingsDeps | undefi
     const parsed = parseStandingBody(req.body, "update");
     if (!parsed.ok) { res.status(400).json({ error: "bad_request", message: parsed.message }); return; }
     try {
-      const doc = await d.store.update(tenantId, id, parsed.fields, parsed.link, actorId(req.auth));
+      const doc = await editStanding(d, tenantId, id, parsed.fields, parsed.link, actorId(req.auth));
       if (!doc) { notFound(res); return; }
       res.json(publicView(doc, d.now()));
     } catch { unavailable(res); }
@@ -115,10 +119,8 @@ export function createStandingMeetingsRouter(deps: StandingMeetingsDeps | undefi
       const id = idOf(req, res); if (!id) return;
       if (!isObj(req.body) || Object.keys(req.body).length) { res.status(400).json({ error: "bad_request", message: "body must be {}" }); return; }
       try {
-        const actor = actorId(req.auth);
-        const doc = await d.store.update(tenantId, id, { enabled }, undefined, actor);
+        const doc = await editStanding(d, tenantId, id, { enabled }, undefined, actorId(req.auth));
         if (!doc) { notFound(res); return; }
-        if (!enabled) await d.queue.cancelQueuedStanding(tenantId, id, actor);
         res.json(publicView(doc, d.now()));
       } catch { unavailable(res); }
     });

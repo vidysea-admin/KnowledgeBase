@@ -10,7 +10,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CAPTURE_JOBS, CaptureJobQueue } from "../../../apps/api/src/join-rules/capture-job-queue.js";
-import { StandingMeetingStore } from "../../../apps/api/src/standing-meetings/store.js";
+import { editStanding, StandingMeetingStore } from "../../../apps/api/src/standing-meetings/store.js";
 import { parseTickArgs, runStandingTick, STANDING_EARLY_MS, STANDING_LEAD_MS } from "./standing-tick.js";
 
 type Db = ConstructorParameters<typeof CaptureJobQueue>[0];
@@ -56,7 +56,7 @@ test("inside the lead window: one job, notBefore = start - 2 min, until = end, s
   assert.equal(job?.until, new Date(END).toISOString());
   assert.equal(job?.actor, "standing");
   assert.deepEqual(job?.source, { kind: "standing", standingId: entry._id, occurrenceStart: new Date(START).toISOString(), title: "TOC weekly group" });
-  assert.equal(job?.standingKey, `${entry._id}:${new Date(START).toISOString()}`);
+  assert.equal(job?.standingKey, `${entry._id}:0:${new Date(START).toISOString()}`, "entry id, revision, occurrence start");
   assert.equal(job?.meetingUrl, LINK);
   assert.ok(!logs.join("\n").includes("abc-defg-hij") && !logs.join("\n").includes("secretcode"), logs.join("\n"));
 }));
@@ -101,4 +101,75 @@ test("DST zone: a New York entry is queued against its local time on the far sid
   clock.t = Date.parse("2026-11-01T13:55:00.000Z");
   const [id] = (await tick()).created;
   assert.equal((await db.collection(CAPTURE_JOBS).findOne({ _id: id as never }))?.source?.occurrenceStart, "2026-11-01T14:00:00.000Z");
+}));
+
+type JobRow = { _id: string; state: string; meetingUrl: string; notBefore?: string; standingKey?: string };
+/** Oldest first by revision, then occurrence: the fixed test clock gives every job the same requestedAt, and _id ends in random hex. */
+const jobsOf = async (db: Db) => ((await db.collection(CAPTURE_JOBS).find({}).toArray()) as unknown as JobRow[])
+  .sort((x, y) => { const k = (j: JobRow) => (j.standingKey ?? "").split(":").slice(1).join(":"); return k(x) < k(y) ? -1 : k(x) > k(y) ? 1 : 0; });
+
+test("fix cycle 1: editing the link while queued cancels the old job and the next tick queues the corrected one", { skip }, () => withDb(async ({ db, queue, store, tick }) => {
+  const entry = await store.create("a", fields, link);
+  await tick();
+  const NEW = "https://meet.google.com/xyz-abcd-efg?pwd=other";
+  await editStanding({ store, queue }, "a", entry._id, {}, { meetingUrl: NEW, meetingKey: "meet:xyz-abcd-efg", platform: "meet" }, "user:u1");
+  assert.equal((await tick()).created.length, 1);
+  const [old, fresh] = await jobsOf(db);
+  assert.equal(old!.state, "cancelled"); assert.equal(fresh!.state, "queued"); assert.equal(fresh!.meetingUrl, NEW);
+  assert.equal(fresh!.standingKey, `${entry._id}:1:${new Date(START).toISOString()}`);
+}));
+
+test("fix cycle 1: moving the time 19:00 -> 23:00 cancels the queued job; the new occurrence is queued at ITS lead window", { skip }, () => withDb(async ({ db, clock, queue, store, tick }) => {
+  const entry = await store.create("a", fields, link);
+  await tick();
+  await editStanding({ store, queue }, "a", entry._id, { ...fields, time: "23:00" }, undefined);
+  assert.deepEqual((await tick()).created, [], "23:00 IST = 17:30Z is not inside the lead window yet");
+  clock.t = Date.parse("2026-12-01T17:25:00.000Z");
+  assert.equal((await tick()).created.length, 1);
+  const [old, fresh] = await jobsOf(db);
+  assert.equal(old!.state, "cancelled");
+  assert.equal(fresh!.notBefore, "2026-12-01T17:28:00.000Z");
+}));
+
+test("fix cycle 1: enabled:false cancels the queued job and no tick queues it; an unchanged edit never makes a second job", { skip }, () => withDb(async ({ db, queue, store, tick }) => {
+  const off = await store.create("a", fields, link);
+  await tick();
+  await editStanding({ store, queue }, "a", off._id, { ...fields, enabled: false }, undefined);
+  assert.deepEqual((await tick()).created, []);
+  assert.deepEqual((await jobsOf(db)).map(j => j.state), ["cancelled"]);
+  await db.collection(CAPTURE_JOBS).deleteMany({});
+  const same = await store.create("a", fields, link);
+  await tick();
+  await editStanding({ store, queue }, "a", same._id, { ...fields, title: "Renamed" }, { ...link });
+  assert.deepEqual((await tick()).created, []);
+  assert.deepEqual((await jobsOf(db)).map(j => j.state), ["queued"]);
+}));
+
+test("fix cycle 1: pause then resume inside the lead window gives the occurrence back (resume bumps the revision)", { skip }, () => withDb(async ({ db, queue, store, tick }) => {
+  const entry = await store.create("a", fields, link);
+  await tick();
+  await editStanding({ store, queue }, "a", entry._id, { enabled: false }, undefined);
+  await editStanding({ store, queue }, "a", entry._id, { enabled: true }, undefined);
+  assert.equal((await tick()).created.length, 1);
+  assert.deepEqual((await jobsOf(db)).map(j => j.state), ["cancelled", "queued"]);
+}));
+
+test("fix cycle 1: tick race - an entry deleted or paused while its job was being created gets that job cancelled at once", { skip }, () => withDb(async ({ db, queue, store, logs }) => {
+  for (const change of ["delete", "pause"] as const) {
+    await db.collection(CAPTURE_JOBS).deleteMany({});
+    const entry = await store.create("a", fields, link);
+    const racing = {
+      listEnabled: (t: readonly string[]) => store.listEnabled(t),
+      get: async (tenantId: string, id: string) => {
+        // The admin's request lands between the tick's list and its re-read.
+        if (change === "delete") await store.remove(tenantId, id); else await store.update(tenantId, id, { enabled: false }, undefined, undefined, true);
+        return store.get(tenantId, id);
+      },
+    };
+    const r = await runStandingTick({ queue, store: racing, tenants: ["a"], log: l => logs.push(l) });
+    assert.deepEqual(r.created, [], change);
+    assert.deepEqual((await jobsOf(db)).map(j => j.state), ["cancelled"], change);
+    assert.ok(logs.some(l => l.includes(entry._id) && l.includes("changed while queuing")), logs.join("\n"));
+    await store.remove("a", entry._id);
+  }
 }));

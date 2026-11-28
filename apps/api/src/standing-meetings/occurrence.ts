@@ -41,13 +41,17 @@ function offsetAt(t: number, zone: string): number {
   return Date.UTC(w.y, w.m - 1, w.d, w.h, w.mi, w.s) - Math.floor(t / 1000) * 1000;
 }
 
-/** The UTC instant of local `y-m-d h:mi` (month 1-12) in `zone`. */
+/**
+ * The UTC instant of local `y-m-d h:mi` (month 1-12) in `zone`. The two candidate offsets are the zone's offsets a day
+ * either side (at most one transition lies between). A candidate is real when the zone shows that offset at it.
+ * Both real (fall-back overlap): the EARLIER instant. Neither real (spring-forward gap): the LATER one, i.e. the wall
+ * time moved forward by the skipped hour (02:30 that does not exist in New York becomes 03:30 EDT).
+ */
 export function localToUtc(y: number, m: number, d: number, h: number, mi: number, zone: string): number {
   const wall = Date.UTC(y, m - 1, d, h, mi);
-  let t = wall - offsetAt(wall, zone);
-  const second = offsetAt(t, zone);
-  if (wall - second !== t) t = wall - second;
-  return t;
+  const candidates = [...new Set([offsetAt(wall - 86_400_000, zone), offsetAt(wall + 86_400_000, zone)])].map(off => ({ t: wall - off, off }));
+  const real = candidates.filter(c => offsetAt(c.t, zone) === c.off).map(c => c.t);
+  return real.length ? Math.min(...real) : Math.max(...candidates.map(c => c.t));
 }
 
 /** The occurrence that is running now (start <= now < end) or, failing that, the next one; null for a malformed schedule. */

@@ -2,12 +2,15 @@
  * scripts/webinar/send-now/standing-tick.ts - D-266 R2. Turns standing meetings (apps/api/src/standing-meetings) into
  * capture jobs: for each ENABLED entry of a served tenant, the occurrence running now or next, in the entry's own time
  * zone; once now >= start - STANDING_LEAD_MS (and before the end) ONE job is queued with notBefore = start - 2 min and
- * until = end. The occurrence key `${standingId}:${occurrenceStart}` is unique in capture_jobs and kept after the job
- * ends, so a rerun (every bot loop) never queues a second job for the same occurrence.
+ * until = end. The occurrence key `${standingId}:${rev}:${occurrenceStart}` is unique in capture_jobs and kept after
+ * the job ends, so a rerun never queues a second job for the same occurrence; `rev` (store.ts) grows when an admin
+ * changes when/where the bot goes or pauses/resumes, so the corrected occurrence gets a fresh key. After creating a
+ * job the entry is read again: if it was deleted, paused or edited meanwhile, the new job is cancelled at once.
  *
  *   node --import tsx scripts/webinar/send-now/standing-tick.ts --once
  *
- * Called by the bot loop BEFORE the queue worker claims. The queue worker gives a standing job a 600 s admission
+ * NOT CALLED YET: the bot loop (docker/meeting-bot/entrypoint.sh) does not run this; that wiring is a separate unit
+ * after W3 lands, and it must run before the queue worker claims. The queue worker gives a standing job a 600 s admission
  * timeout (queue-worker.ts), so an empty or locked room ends the job and the summary mail says "not admitted".
  * The link is re-checked here with the hosted send-now rules (checkHostedLink) and again by the bot before it joins.
  * Env: MONGODB_URL, MONGODB_DB, LKB_SEND_NOW_TENANTS / LKB_TENANT_ID. Exit 0 (also when nothing was due), 1 config or
@@ -33,7 +36,7 @@ export function parseTickArgs(argv: readonly string[]): { once: true } {
 }
 
 export interface StandingTickOptions {
-  queue: CaptureJobQueue; store: Pick<StandingMeetingStore, "listEnabled">; tenants: readonly string[];
+  queue: CaptureJobQueue; store: Pick<StandingMeetingStore, "listEnabled" | "get">; tenants: readonly string[];
   log?: (line: string) => void; leadMs?: number;
 }
 
@@ -52,12 +55,19 @@ export async function runStandingTick(o: StandingTickOptions): Promise<{ created
     if (!occ || t < occ.start.getTime() - lead || t >= occ.end.getTime()) continue;
     const link = checkHostedLink(entry.meetingUrl);
     if (!link.ok) { log(`[standing] ${entry._id} link refused (${link.reason}); no job`); continue; }
-    const occurrenceStart = occ.start.toISOString();
+    const occurrenceStart = occ.start.toISOString(), rev = entry.rev ?? 0;
     try {
       const job = await o.queue.create(entry.tenantId, link, occ.end.toISOString(), {
         actor: "standing", notBefore: new Date(occ.start.getTime() - STANDING_EARLY_MS).toISOString(),
-        source: { kind: "standing", standingId: entry._id, occurrenceStart, title: entry.title }, standingKey: `${entry._id}:${occurrenceStart}`,
+        source: { kind: "standing", standingId: entry._id, occurrenceStart, title: entry.title }, standingKey: `${entry._id}:${rev}:${occurrenceStart}`,
       });
+      // Race: an admin may have deleted, paused or edited the entry between our read and this insert.
+      const now2 = await o.store.get(entry.tenantId, entry._id);
+      if (!now2 || !now2.enabled || (now2.rev ?? 0) !== rev) {
+        await o.queue.cancel(entry.tenantId, job._id, "standing");
+        log(`[standing] ${entry._id} changed while queuing; cancelled ${job._id}`);
+        continue;
+      }
       created.push(job._id);
       log(`[standing] ${entry._id} queued ${job._id} for ${occurrenceStart}`);
     } catch (error) {

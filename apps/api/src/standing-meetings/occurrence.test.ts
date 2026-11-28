@@ -55,3 +55,26 @@ test("an empty or malformed schedule has no occurrence", () => {
   assert.equal(currentOrNextOccurrence({ weekdays: [1], time: "25:00", timeZone: "UTC", lengthMinutes: 30 }, at("2026-12-01T00:00:00Z")), null);
   assert.equal(currentOrNextOccurrence({ weekdays: [1], time: "10:00", timeZone: "Nope/Zone", lengthMinutes: 30 }, at("2026-12-01T00:00:00Z")), null);
 });
+
+test("fix cycle 1: a meeting that crosses local midnight is still the RUNNING occurrence after midnight (yesterday's start)", () => {
+  // Monday 23:30 Asia/Kolkata for 120 min = Mon 18:00Z .. Mon 20:00Z. 2026-11-30 is a Monday.
+  const s = { weekdays: [1], time: "23:30", timeZone: "Asia/Kolkata", lengthMinutes: 120 };
+  // 00:15 IST on Tuesday = 18:45Z Monday: local date is already Tuesday, the Monday occurrence is running.
+  assert.deepEqual(occ(s, "2026-11-30T18:45:00.000Z"), ["2026-11-30T18:00:00.000Z", "2026-11-30T20:00:00.000Z"]);
+});
+
+test("fix cycle 1: a local time inside a spring-forward gap resolves to the LATER instant (wall clock + the skipped hour)", () => {
+  // America/New_York 2027-03-14 02:30 does not exist; 03:30 EDT = 07:30Z.
+  assert.equal(new Date(localToUtc(2027, 3, 14, 2, 30, "America/New_York")).toISOString(), "2027-03-14T07:30:00.000Z");
+  // America/Los_Angeles 2027-03-14 02:30 -> 03:30 PDT = 10:30Z.
+  assert.equal(new Date(localToUtc(2027, 3, 14, 2, 30, "America/Los_Angeles")).toISOString(), "2027-03-14T10:30:00.000Z");
+  // Europe/Berlin 2027-03-28 02:30 -> 03:30 CEST = 01:30Z.
+  assert.equal(new Date(localToUtc(2027, 3, 28, 2, 30, "Europe/Berlin")).toISOString(), "2027-03-28T01:30:00.000Z");
+  // A fall-back overlap takes the EARLIER instant: New York 2026-11-01 01:30 EDT = 05:30Z.
+  assert.equal(new Date(localToUtc(2026, 11, 1, 1, 30, "America/New_York")).toISOString(), "2026-11-01T05:30:00.000Z");
+  // Ordinary times on both sides of the world.
+  assert.equal(new Date(localToUtc(2026, 7, 1, 12, 0, "Europe/Berlin")).toISOString(), "2026-07-01T10:00:00.000Z");
+  assert.equal(new Date(localToUtc(2026, 7, 1, 12, 0, "Australia/Sydney")).toISOString(), "2026-07-01T02:00:00.000Z");
+  assert.equal(new Date(localToUtc(2026, 12, 1, 12, 0, "Australia/Sydney")).toISOString(), "2026-12-01T01:00:00.000Z");
+  assert.equal(new Date(localToUtc(2026, 12, 1, 12, 0, "America/Los_Angeles")).toISOString(), "2026-12-01T20:00:00.000Z");
+});

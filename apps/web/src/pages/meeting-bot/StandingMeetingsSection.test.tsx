@@ -95,3 +95,44 @@ test("nextOccurrenceText: paused, none, and a local time", () => {
   expect(nextOccurrenceText({ ...entry, nextStart: undefined })).toBe("no upcoming occurrence");
   expect(nextOccurrenceText(entry)).toMatch(/^Next: /);
 });
+
+test("fix cycle 1: Edit fills the form, a blank link keeps the stored one, Save changes PUTs and shows the updated entry", async () => {
+  const updated = { ...entry, title: "Renamed", time: "23:00", weekdays: [2] };
+  const fetcher = vi.fn(async (_url: unknown, init?: RequestInit) => init?.method === "PUT" ? reply(updated) : reply({ meetings: [entry] }));
+  vi.stubGlobal("fetch", fetcher);
+  render(<StandingMeetingsSection apiKey="k" />);
+  const item = (await screen.findByText(/TOC weekly group/)).closest("li")!;
+  fireEvent.click(within(item).getByRole("button", { name: "Edit" }));
+  expect((screen.getByLabelText("Title") as HTMLInputElement).value).toBe("TOC weekly group");
+  expect((screen.getByLabelText("Join link") as HTMLInputElement).value).toBe("");
+  expect((screen.getByLabelText("Tue") as HTMLInputElement).checked).toBe(true);
+  expect((screen.getByLabelText("Start time") as HTMLInputElement).value).toBe("19:00");
+  fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Renamed" } });
+  fireEvent.click(screen.getByLabelText("Thu"));
+  fireEvent.change(screen.getByLabelText("Start time"), { target: { value: "23:00" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await screen.findByText(/Renamed/);
+  const put = fetcher.mock.calls.find(c => c[1]?.method === "PUT")!;
+  expect(String(put[0])).toMatch(/\/calendar\/standing-meetings\/standing-0123456789ab$/);
+  expect(JSON.parse(String(put[1]!.body))).toEqual({ title: "Renamed", weekdays: [2], time: "23:00", timeZone: "Asia/Kolkata", lengthMinutes: 60 });
+  expect(screen.queryByText(/TOC weekly group/)).toBeNull();
+  expect(screen.getByRole("button", { name: "Add standing meeting" })).toBeInTheDocument();
+});
+
+test("fix cycle 1: a new link typed while editing is sent; a 400 keeps the form in edit mode with the server's reason", async () => {
+  const fetcher = vi.fn(async (_url: unknown, init?: RequestInit) => init?.method === "PUT"
+    ? reply({ error: "bad_request", message: "the join link was refused: not-https" }, 400) : reply({ meetings: [entry] }));
+  vi.stubGlobal("fetch", fetcher);
+  render(<StandingMeetingsSection apiKey="k" />);
+  const item = (await screen.findByText(/TOC weekly group/)).closest("li")!;
+  fireEvent.click(within(item).getByRole("button", { name: "Edit" }));
+  fireEvent.change(screen.getByLabelText("Join link"), { target: { value: "http://meet.google.com/abc-defg-hij" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await screen.findByText(/Refused \(400\)\. Server said: the join link was refused: not-https/);
+  expect(JSON.parse(String(fetcher.mock.calls.find(c => c[1]?.method === "PUT")![1]!.body)).meetingUrl).toBe("http://meet.google.com/abc-defg-hij");
+  expect(screen.getByRole("button", { name: "Save changes" })).toBeInTheDocument();
+  expect(screen.getByText(/TOC weekly group/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel edit" }));
+  expect(screen.getByRole("button", { name: "Add standing meeting" })).toBeInTheDocument();
+  expect((screen.getByLabelText("Title") as HTMLInputElement).value).toBe("");
+});
