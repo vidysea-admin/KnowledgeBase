@@ -160,6 +160,22 @@ test("send-now (D-265 W1): only an active admin session holds it; it is no longe
     assert.equal((await post("a1")).status, 503, "admin passes the scope check (then fails closed: no launcher in this rig)");
     assert.equal((await post("m1")).json?.error, "forbidden", "member is refused by the scope check");
     assert.equal((await r.call("POST", "/calendar/send-now", { bearer: "key-ask", body: {} })).status, 403, "a key without send-now is still refused");
+    const viewer = await post("v1");
+    assert.equal(viewer.status, 403, "viewer is refused (read-only role)");
+    // Review: the live-capture privacy toggle shares the send-now scope; an admin passes the scope check there too (intended:
+    // whoever may send the bot may make its capture private), a member does not.
+    const privacy = async (userId: string) => {
+      const token = await r.login("tA", userId), sid = [...r.mem.rows.values()].filter((x) => x.userId === userId).at(-1)!._id;
+      return r.call("POST", "/meeting-bot/privacy/s1", { cookie: token, origin: ORIGIN, csrf: true, sid, body: { generation: 1, action: "private-start" } });
+    };
+    assert.notEqual((await privacy("a1")).json?.error, "forbidden", "admin passes the privacy scope check");
+    assert.equal((await privacy("m1")).json?.error, "forbidden", "member is refused on the privacy toggle");
+    // Demotion takes effect on the next request with the SAME session (the role is re-read per request).
+    const token = await r.login("tA", "a1"), sid = [...r.mem.rows.values()].filter((x) => x.userId === "a1").at(-1)!._id;
+    const send = () => r.call("POST", "/calendar/send-now", { cookie: token, origin: ORIGIN, csrf: true, sid, body: { meetingUrl: "https://meet.google.com/abc-defg-hij", until: "18:00" } });
+    assert.equal((await send()).status, 503, "admin before demotion");
+    r.users.list.find((u) => u._id === "a1")!.role = "member";
+    assert.equal((await send()).json?.error, "forbidden", "demoted admin loses send-now on the next request");
   } finally { await r.close(); }
 });
 
