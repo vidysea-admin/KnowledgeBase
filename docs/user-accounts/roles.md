@@ -13,15 +13,15 @@ row, so a role change applies on the very next request. Scope names are the ones
 |---|---|
 | `viewer` | `ask`, `search`, `citations`, `sessions`, `graph`, `gaps`, `calendar`, `sources` |
 | `member` | everything `viewer` has, plus `ingest`, `whatsapp`, `whatsapp-link` (new) |
-| `admin` | everything `member` has, plus `user-admin` (new), `whatsapp-admin` (new), `join-rules`, `registration:approve`, `answer-policy:read`, `answer-policy:write` |
+| `admin` | everything `member` has, plus `user-admin` (new), `whatsapp-admin` (new), `join-rules`, `registration:approve`, `answer-policy:read`, `answer-policy:write`, `send-now` (added by D-265) |
 
 New scope names `user-admin`, `whatsapp-link`, `whatsapp-admin` were added to `EXTRA_SCOPES` in
 `scripts/lib/mint-scopes.mjs` together, so no later unit edits that file.
 
 ## What no role ever holds
 
-`hosting`, `keys`, `jobs`, `operations:write`, `automation:read`, `automation:write`, `automation:operate`, `send-now`,
-`webhooks`, `gmail`. These stay API-key (operator) scopes. `apps/api/src/user-accounts/principal.test.ts` asserts that
+`hosting`, `keys`, `jobs`, `operations:write`, `automation:read`, `automation:write`, `automation:operate`,
+`webhooks`, `gmail`. These stay API-key (operator) scopes. (`send-now` was in this list until D-265 moved it to the `admin` role.) `apps/api/src/user-accounts/principal.test.ts` asserts that
 none of them appears in any role.
 
 ## Other account states

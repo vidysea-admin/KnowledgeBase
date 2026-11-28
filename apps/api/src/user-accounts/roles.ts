@@ -2,7 +2,8 @@
  * apps/api/src/user-accounts/roles.ts -- unit `ua-session-core`, spec UA-9. The ONE role -> scope table.
  * A session's scopes are derived from the user's CURRENT role on every request (never copied into the
  * session row), so a role change applies on the very next request. No role ever holds an operator scope:
- * those stay API-key scopes (`OPERATOR_ONLY_SCOPES`, asserted against ALL_SCOPES in the tests).
+ * those stay API-key scopes (`OPERATOR_ONLY_SCOPES`, asserted against ALL_SCOPES in the tests). `send-now` left that
+ * list in D-265 (W1): the admin role holds it so the website's "Send bot now" works for a signed-in admin.
  * Approved table: docs/user-accounts/roles.md.
  */
 import type { Users } from "@lkb/core";
@@ -12,7 +13,7 @@ export type Role = "admin" | "member" | "viewer";
 
 const VIEWER = ["ask", "search", "citations", "sessions", "graph", "gaps", "calendar", "sources"] as const;
 const MEMBER = [...VIEWER, "ingest", "whatsapp", "whatsapp-link"] as const;
-const ADMIN = [...MEMBER, "user-admin", "whatsapp-admin", "join-rules", "registration:approve", "answer-policy:read", "answer-policy:write"] as const;
+const ADMIN = [...MEMBER, "user-admin", "whatsapp-admin", "join-rules", "registration:approve", "answer-policy:read", "answer-policy:write", "send-now"] as const;
 
 export const ROLE_SCOPES: Readonly<Record<Role, readonly string[]>> = Object.freeze({
   viewer: Object.freeze([...VIEWER]), member: Object.freeze([...MEMBER]), admin: Object.freeze([...ADMIN]),
@@ -20,7 +21,7 @@ export const ROLE_SCOPES: Readonly<Record<Role, readonly string[]>> = Object.fre
 
 /** Scopes that stay with operator API keys; a role must never hold one. */
 export const OPERATOR_ONLY_SCOPES: readonly string[] = Object.freeze([
-  "hosting", "keys", "jobs", "operations:write", "automation:read", "automation:write", "automation:operate", "send-now", "webhooks", "gmail",
+  "hosting", "keys", "jobs", "operations:write", "automation:read", "automation:write", "automation:operate", "webhooks", "gmail",
 ]);
 
 export function isRole(value: unknown): value is Role {

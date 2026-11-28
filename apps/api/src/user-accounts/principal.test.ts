@@ -142,6 +142,27 @@ test("roles: no operator scope in any role, new scopes are mintable, unknown rol
   const copy = scopesForRole("admin"); copy.push("hosting"); assert.ok(!ROLE_SCOPES.admin.includes("hosting"), "callers get a copy");
 });
 
+test("send-now (D-265 W1): only an active admin session holds it; it is no longer operator-only; other operator scopes stay out of every role", async () => {
+  assert.ok(scopesForRole("admin").includes("send-now"), "admin holds send-now");
+  for (const role of ["member", "viewer"]) assert.ok(!scopesForRole(role).includes("send-now"), `${role} must not hold send-now`);
+  assert.ok(!OPERATOR_ONLY_SCOPES.includes("send-now"), "send-now left OPERATOR_ONLY_SCOPES");
+  for (const s of ["hosting", "keys", "jobs", "operations:write", "automation:read", "automation:write", "automation:operate", "webhooks", "gmail"]) {
+    assert.ok(OPERATOR_ONLY_SCOPES.includes(s), `${s} stays operator-only`);
+    assert.ok(!ROLE_SCOPES.admin.includes(s), `admin must not hold ${s}`);
+  }
+  // HTTP level: the real perimeter + requireScope("send-now"); the rig injects no launcher, so a request that passes the scope check
+  // fails closed with 503 (calendar router) while one that does not is 403.
+  const r = await rig(); try {
+    const post = async (userId: string) => {
+      const token = await r.login("tA", userId), sid = [...r.mem.rows.values()].find((x) => x.userId === userId)!._id;
+      return r.call("POST", "/calendar/send-now", { cookie: token, origin: ORIGIN, csrf: true, sid, body: { meetingUrl: "https://meet.google.com/abc-defg-hij", until: "18:00" } });
+    };
+    assert.equal((await post("a1")).status, 503, "admin passes the scope check (then fails closed: no launcher in this rig)");
+    assert.equal((await post("m1")).json?.error, "forbidden", "member is refused by the scope check");
+    assert.equal((await r.call("POST", "/calendar/send-now", { bearer: "key-ask", body: {} })).status, 403, "a key without send-now is still refused");
+  } finally { await r.close(); }
+});
+
 test("without userAccounts deps the cookie is ignored and /auth, /admin are not mounted (API keys unchanged)", async () => {
   const s = await startTestServer(buildTestDeps({ keyStore: fakeKeyStore({ k: { tenantId: "tA", scopes: ["ask"] } }) }));
   try {
