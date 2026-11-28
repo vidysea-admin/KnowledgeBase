@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { CAPTURE_JOBS, CaptureJobQueue } from "../../../apps/api/src/join-rules/capture-job-queue.js";
 import { createQueuedSendNowDeps } from "../../../apps/api/src/join-rules/send-now-queue.js";
 import type { ManualWorkerDeps } from "../../../packages/meeting-bot/src/manual-jobs/worker.js";
-import { defaultJobMailer, doorWaitMail, istClock, jobSummaryMail, parseArgs, recordArgsFor, redactRecorderLine, runQueueOnce, testContextMailer, type JobMailer } from "./queue-worker.js";
+import { defaultJobMailer, doorWaitMail, istClock, jobSummaryMail, parseArgs, recordArgsFor, redactRecorderLine, runQueueOnce, STANDING_ADMISSION_TIMEOUT_S, testContextMailer, type JobMailer } from "./queue-worker.js";
 import { QueueJobMirror } from "./queue-store.js";
 
 /** Typed from the queue, so the test never resolves a second `mongodb` copy for types. */
@@ -393,3 +393,38 @@ test("W2 review: a hung transport delays the exit by ONE mail timeout, not two (
   assert.ok(took < 750, `exit waited ${took} ms for two hung mails (sequential would be >= 800)`);
   assert.equal(logs.filter(l => l.includes("mail skipped")).length, 2);
 }));
+
+const T0 = { jobId: "send-now-20261128113536-abcdef", platform: "meet", state: "completed", requestedAt: "2026-11-28T11:35:36.000Z" } as const;
+const sentBy = (sender: Parameters<typeof jobSummaryMail>[1]) => /^Sent by: (.*)$/m.exec(jobSummaryMail(T0, sender).body)?.[1];
+test("D-266 actor: the summary mail says who sent the job, by actor id only (never an email), and the standing title safely", () => {
+  assert.equal(sentBy({ actor: "user:6650a1b2c3" }), "website user (user:6650a1b2c3)");
+  assert.equal(sentBy({ actor: "key-abc123" }), "key (key-abc123)");
+  assert.equal(sentBy({ actor: "standing", source: { kind: "standing", standingId: "standing-0123456789ab", occurrenceStart: "2026-11-28T11:30:00.000Z", title: "TOC weekly group" } }), "standing: TOC weekly group");
+  assert.equal(sentBy({}), "unknown");
+  assert.equal(sentBy(undefined), "unknown");
+  for (const actor of ["user:a@example.org", "a@example.org", "user:x\nBcc: y", "x".repeat(200)]) assert.equal(sentBy({ actor }), "unknown", actor);
+  for (const title of ["Join https://meet.google.com/abc-defg-hij?pwd=secret", "zoom.us/j/1 passcode", "a\r\nBcc: evil@example.org", "x".repeat(500)]) {
+    const mail = jobSummaryMail(T0, { actor: "standing", source: { kind: "standing", standingId: "standing-0123456789ab", occurrenceStart: "2026-11-28T11:30:00.000Z", title } });
+    noLeak(mail.subject + mail.body);
+    assert.ok(!/Bcc|example\.org/.test(mail.body), mail.body);
+    const line = /^Sent by: (.*)$/m.exec(mail.body)![1]!;
+    assert.ok(line.length <= 140, line);
+  }
+});
+
+test("D-266 R2: a standing job runs the recorder with a 600 s admission timeout; a send-now job keeps today's value", { skip }, async () => {
+  const db = client!.db(`lkb_sendnow_worker_${randomBytes(4).toString("hex")}`);
+  try {
+    const q = new CaptureJobQueue(db); await q.ensureIndexes();
+    const envs: NodeJS.ProcessEnv[] = [];
+    const deps: ManualWorkerDeps = { ...noTicks, async launch(_root, _args, env) { envs.push(env); } };
+    const plan = { meetingUrl: "https://meet.google.com/abc-defg-hij", meetingKey: "meet:abc-defg-hij", platform: "meet" };
+    await q.create("a", plan, until(), { actor: "standing", source: { kind: "standing", standingId: "standing-0123456789ab", occurrenceStart: new Date().toISOString(), title: "W" }, standingKey: "k", notBefore: new Date(Date.now() - 1000).toISOString() });
+    await runQueueOnce({ queue: q, tenants: ["a"], root, maxWaitS: 0, recordArgs: [], deps, ...quiet });
+    await q.create("a", plan, until(), { actor: "user:u1" });
+    await runQueueOnce({ queue: q, tenants: ["a"], root, maxWaitS: 0, recordArgs: [], deps, ...quiet });
+    assert.equal(STANDING_ADMISSION_TIMEOUT_S, "600");
+    assert.equal(envs[0]!.LKB_ADMISSION_TIMEOUT_S, "600");
+    assert.equal(envs[1]!.LKB_ADMISSION_TIMEOUT_S, process.env.LKB_ADMISSION_TIMEOUT_S);
+  } finally { await db.dropDatabase(); }
+});

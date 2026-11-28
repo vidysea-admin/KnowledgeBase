@@ -98,12 +98,27 @@ const safe = {
   id: (v: string) => CAPTURE_JOB_ID.test(v) ? v : "(unrecognised id)",
 };
 
-/** The one mail sent when a job ends: the timeline in IST, the final state, the job id. */
-export function jobSummaryMail(job: Timeline): { subject: string; body: string } {
+/** D-266: who sent the job. Actor ids only (`user:<id>`, a key id), never an email; a standing entry by its admin-entered title,
+ * one line, bounded, and hidden when it looks like a link or an address (titles are refused like that at entry; this is the second wall). */
+export type JobSender = Pick<CaptureJobDoc, "actor" | "source">;
+const LINKISH_TITLE = /[a-z][a-z0-9+.-]*:\/\/|www\.|[a-z0-9-]+\.[a-z]{2,24}(?![a-z])|@|passcode|pwd/i;
+export function sentByText(sender: JobSender | undefined): string {
+  if (sender?.source?.kind === "standing") {
+    const title = typeof sender.source.title === "string" ? sender.source.title.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim().slice(0, 120) : "";
+    return `standing: ${title && !LINKISH_TITLE.test(title) ? title : "(title not shown)"}`;
+  }
+  const actor = sender?.actor;
+  if (typeof actor === "string" && /^user:[A-Za-z0-9_.-]{1,64}$/.test(actor)) return `website user (${actor})`;
+  if (typeof actor === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(actor) && actor !== "standing") return `key (${actor})`;
+  return "unknown";
+}
+
+/** The one mail sent when a job ends: the timeline in IST, the final state, the job id, who sent it. */
+export function jobSummaryMail(job: Timeline, sender?: JobSender): { subject: string; body: string } {
   const platform = safe.platform(job.platform), state = safe.state(job.state);
   const admitted = (job.joined === undefined || job.joined === "yes" || job.joined === "assumed") && valid(job.joinedAt);
   const lines = [
-    `Job: ${safe.id(job.jobId)}`, `Platform: ${platform}`, `Final state: ${state}`,
+    `Job: ${safe.id(job.jobId)}`, `Platform: ${platform}`, `Final state: ${state}`, `Sent by: ${sentByText(sender)}`,
     `Sent: ${valid(job.requestedAt) ? istStamp(job.requestedAt) : "unknown"}`,
     `Reached the door: ${valid(job.waitingAt) ? istStamp(job.waitingAt) : "never"}`,
     `Admitted: ${admitted ? istStamp(job.joinedAt!) : "not admitted"}`,
@@ -121,6 +136,8 @@ export function doorWaitMail(job: { jobId: string; platform: string }, waitingSi
 export const DOOR_WATCH_MS = 15_000;
 export const DOOR_WAIT_MS = 10 * 60_000;
 export const MAIL_TIMEOUT_MS = 45_000;
+/** D-266 R2: a standing job gives up after 10 min at the door (the recorder default stays 900 s for send-now). */
+export const STANDING_ADMISSION_TIMEOUT_S = "600";
 
 export function parseArgs(argv: readonly string[]): { maxWaitS: number } {
   if (argv[0] !== "--once") throw new Error("usage: queue-worker.ts --once [--max-wait-s N]");
@@ -190,7 +207,8 @@ export async function runQueueOnce(o: QueueWorkerOptions): Promise<QueueWorkerRe
   let final = "failed";
   try {
     await runManualWorker(o.root, mirror, job.tenantId, job._id, { ...(o.deps ?? defaultManualWorkerDeps), recordArgs: o.recordArgs,
-      onRecorderLine: line => log(`[recorder ${job!._id}] ${redactRecorderLine(line)}`) });
+      onRecorderLine: line => log(`[recorder ${job!._id}] ${redactRecorderLine(line)}`),
+      ...(job.source?.kind === "standing" ? { env: { LKB_ADMISSION_TIMEOUT_S: STANDING_ADMISSION_TIMEOUT_S } } : {}) });
   } catch {
     // runManualWorker only throws before launch (unreadable request): record that as a failure.
     mirror.writeProgress(mirror.request, "failed");
@@ -206,7 +224,7 @@ export async function runQueueOnce(o: QueueWorkerOptions): Promise<QueueWorkerRe
     log(`[send-now-queue] ${job._id} finished: ${final}`);
     const summary = (async () => {
       let message: { subject: string; body: string };
-      try { message = jobSummaryMail(ended ?? { jobId: job!._id, platform: job!.platform, state: "unknown", requestedAt: job!.requestedAt }); }
+      try { message = jobSummaryMail(ended ?? { jobId: job!._id, platform: job!.platform, state: "unknown", requestedAt: job!.requestedAt }, { actor: job!.actor, source: job!.source }); }
       catch { log("[send-now-queue] mail skipped: summary could not be built"); return; }
       await send(message);
     })();

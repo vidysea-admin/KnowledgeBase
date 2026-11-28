@@ -90,8 +90,8 @@ File ownership is exclusive per wave; two units never edit one file in the same 
 6. Viewer guard: generated route-enumeration test (UA-9a) passes; adding a throwaway POST route in
    the test fails the build until classified (proves the test bites).
 7. Role to scope: changing a user's role changes the very next request's scopes; no role holds
-   `hosting`, `keys`, `jobs`, `operations:write`, `automation:*`, `send-now`, `webhooks`, `gmail`
-   (asserted against `ALL_SCOPES`); `mint-scopes.test.mjs` passes with the three new names.
+   `hosting`, `keys`, `jobs`, `operations:write`, `automation:*`, `webhooks`, `gmail`
+   (asserted against `ALL_SCOPES`; `admin` holds `send-now` since D-265 W1); `mint-scopes.test.mjs` passes with the three new names.
 8. Trust proxy: spoofed `X-Forwarded-For` beyond the configured hop count does not change the
    limiter key (test with 0, 1 and 2 hops).
 9. Adversarial brief (checker): forge a cookie, replay across tenants, use a session id as a token,

@@ -14,7 +14,8 @@
  * trace (ISS-T039CMD-001/-002, still open). This router adds an in-process memory of launches it made itself (lost on restart).
  */
 import { Router, type Request, type Response } from "express";
-import { requireScope } from "../auth.js";
+import { actorId, requireScope } from "../auth.js";
+import type { StandingMeetingsDepsValue as StandingMeetingsDeps } from "../standing-meetings/store.js";
 
 export const SEND_NOW_SCOPE = "send-now";
 export const MAX_UNTIL_LENGTH = 64;
@@ -33,7 +34,8 @@ export interface SendNowDeps {
   /** Validates the link (the planner's safety rules), the `until` value and the tenant, and checks the live jobs. Never launches. */
   plan(tenantId: string, request: SendNowRequestValue): Promise<SendNowPlanValue> | SendNowPlanValue;
   /** Starts the bot detached and resolves once it is started. MUST throw when it did not start. Called only after an ok plan. */
-  launch(tenantId: string, plan: Extract<SendNowPlanValue, { ok: true }>, until: string): Promise<{ jobId: string }>;
+  /** `actor` (D-266) is actorId(req.auth): `user:<id>` for a website session, the key id for a key; recorded on the job. */
+  launch(tenantId: string, plan: Extract<SendNowPlanValue, { ok: true }>, until: string, actor?: string): Promise<{ jobId: string }>;
   /**
    * OPTIONAL (flag-gated by the host, ISS-SENDNOWAPI-003): status of a job this API launched. Absent -> GET /calendar/send-now/:jobId is not
    * mounted at all (404, as before this slice). It reports recorder PROCESS state only; "joined the meeting" is never claimed.
@@ -43,8 +45,10 @@ export interface SendNowDeps {
   manualJobs?: {
     list(tenantId: string): Promise<ManualJobValue[]> | ManualJobValue[];
     detail(tenantId: string, jobId: string): Promise<ManualJobValue | null> | ManualJobValue | null;
-    cancel(tenantId: string, jobId: string): Promise<ManualJobValue | null> | ManualJobValue | null;
+    cancel(tenantId: string, jobId: string, actor?: string): Promise<ManualJobValue | null> | ManualJobValue | null;
   };
+  /** D-266 R2: standing meetings (recurring entries the bot has no invite for). Absent -> /calendar/standing-meetings answers 503. */
+  standingMeetings?: StandingMeetingsDeps;
   /** Test seam. */
   now?: () => number;
 }
@@ -113,7 +117,7 @@ export function createSendNowRouter(deps: SendNowDeps): Router {
       }
       inFlight.add(slot);
       let jobId: string;
-      try { ({ jobId } = await deps.launch(tenantId, plan, until)); }
+      try { ({ jobId } = await deps.launch(tenantId, plan, until, actorId(req.auth))); }
       catch (error) {
         if ((error as { code?: string })?.code === "manual_duplicate") {
           res.status(409).json({ error: "send_now_duplicate", reason: "duplicate-live-job", message: "this meeting already has an owned manual job" }); return;
@@ -157,7 +161,7 @@ export function createSendNowRouter(deps: SendNowDeps): Router {
       if (rejectQuery(req, res)) return;
       if (typeof jobId !== "string" || !JOB_ID_PATTERN.test(jobId) || !isObj(req.body) || Object.keys(req.body).length) { res.status(400).json({ error: "bad_request" }); return; }
       try {
-        const job = await jobs.cancel(req.auth!.tenantId, jobId);
+        const job = await jobs.cancel(req.auth!.tenantId, jobId, actorId(req.auth));
         if (!job) { res.status(404).json({ error: "manual_job_not_found" }); return; }
         res.status(202).json(publicManualJob(job)); // Intent is durable; only the owner can acknowledge and finish capture.
       } catch (error) { failure(res, error); }

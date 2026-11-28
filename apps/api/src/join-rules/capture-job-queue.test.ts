@@ -7,7 +7,7 @@ import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { MongoClient, type Db } from "mongodb";
-import { CAPTURE_JOBS, CaptureJobDuplicate, CaptureJobQueue, STALE_OWNER_MS, OWNER_SILENT_MS } from "./capture-job-queue.js";
+import { CAPTURE_JOBS, CaptureJobDuplicate, CaptureJobQueue, STALE_OWNER_MS, OWNER_SILENT_MS, StandingOccurrenceExists } from "./capture-job-queue.js";
 import { createQueuedSendNowDeps } from "./send-now-queue.js";
 
 const URL_ENV = process.env.LKB_TEST_MONGO_URL;
@@ -226,4 +226,60 @@ test("D-265 W2 timeline: waitingAt is the FIRST door write, endedAt the terminal
   const queued = await q.create("a", { ...plan, meetingUrl: "https://meet.google.com/yyy-yyyy-yyy", meetingKey: "meet:yyy-yyyy-yyy" }, "2026-11-26T14:00:00.000Z");
   const cancelled = (await q.cancel("a", queued._id))!;
   assert.equal(cancelled.state, "cancelled"); assert.equal(cancelled.endedAt, new Date(clock.t).toISOString());
+}));
+
+test("D-266 R2: notBefore holds a queued job back until its time; rows without notBefore (older API) claim as before", { skip }, () => withDb(async (db, clock) => {
+  const q = await queueOf(db, clock);
+  const later = await q.create("a", plan, "2026-11-26T12:00:00.000Z", { notBefore: "2026-11-26T10:30:00.000Z" });
+  // An old row written before notBefore existed: no field at all.
+  const other = { ...plan, meetingUrl: "https://meet.google.com/zzz-zzzz-zzz", meetingKey: "meet:zzz-zzzz-zzz" };
+  clock.t += 1000;
+  const old = await q.create("a", other, "2026-11-26T12:00:00.000Z");
+  await db.collection(CAPTURE_JOBS).updateOne({ _id: old._id as never }, { $unset: { notBefore: "", source: "", actor: "", standingKey: "" } });
+  assert.equal((await q.claimNext("w", ["a"]))?._id, old._id, "the older-but-not-yet-due job is skipped, the due one claimed");
+  assert.equal(await q.claimNext("w", ["a"]), null, "nothing else is due");
+  clock.t = Date.parse("2026-11-26T10:30:00.000Z");
+  assert.equal((await q.claimNext("w", ["a"]))?._id, later._id, "due at notBefore");
+}));
+
+test("D-266 R2: a standing occurrence key is unique forever: a rerun after the first job ended creates nothing", { skip }, () => withDb(async (db, clock) => {
+  const q = await queueOf(db, clock);
+  const source = { kind: "standing" as const, standingId: "standing-0123456789ab", occurrenceStart: "2026-11-26T10:10:00.000Z", title: "Weekly" };
+  const opts = { notBefore: "2026-11-26T10:08:00.000Z", source, actor: "standing", standingKey: `${source.standingId}:${source.occurrenceStart}` };
+  const first = await q.create("a", plan, "2026-11-26T11:10:00.000Z", opts);
+  await assert.rejects(q.create("a", plan, "2026-11-26T11:10:00.000Z", opts), StandingOccurrenceExists, "while live");
+  await q.cancel("a", first._id);
+  await assert.rejects(q.create("a", plan, "2026-11-26T11:10:00.000Z", opts), StandingOccurrenceExists, "after it ended");
+  const results = await Promise.allSettled(Array.from({ length: 6 }, () => q.create("a", plan, "2026-11-26T11:10:00.000Z", { ...opts, standingKey: `${source.standingId}:2026-11-27T10:10:00.000Z` })));
+  assert.equal(results.filter(r => r.status === "fulfilled").length, 1, "concurrent ticks: one wins");
+  const row = await db.collection(CAPTURE_JOBS).findOne({ _id: first._id as never });
+  assert.deepEqual(row?.source, source); assert.equal(row?.actor, "standing"); assert.equal(row?.notBefore, "2026-11-26T10:08:00.000Z");
+  // A send-now job on the same meeting while a standing one is live is still the ordinary duplicate.
+  await assert.rejects(q.create("a", plan, "2026-11-26T11:10:00.000Z", { actor: "user:u1" }), CaptureJobDuplicate);
+}));
+
+test("D-266 actor: recorded on create, first canceller recorded as cancelledBy; neither in the public summary", { skip }, () => withDb(async (db, clock) => {
+  const q = await queueOf(db, clock);
+  const job = await q.create("a", plan, "2026-11-26T11:00:00.000Z", { actor: "user:u1" });
+  const claimed = await q.claimNext("w", ["a"]);
+  assert.equal(claimed?.actor, "user:u1");
+  await q.cancel("a", job._id, "key-123");
+  await q.cancel("a", job._id, "user:u2");
+  const row = await db.collection(CAPTURE_JOBS).findOne({ _id: job._id as never });
+  assert.equal(row?.actor, "user:u1"); assert.equal(row?.cancelledBy, "key-123");
+  const queued = await q.create("a", { ...plan, meetingUrl: "https://meet.google.com/yyy-yyyy-yyy", meetingKey: "meet:yyy-yyyy-yyy" }, "2026-11-26T11:00:00.000Z", { actor: "key-9" });
+  await q.cancel("a", queued._id, "user:u3");
+  assert.equal((await db.collection(CAPTURE_JOBS).findOne({ _id: queued._id as never }))?.cancelledBy, "user:u3");
+  const text = JSON.stringify(await q.list("a"));
+  for (const leak of ["user:u", "key-"]) assert.ok(!text.includes(leak), leak);
+}));
+
+test("D-266 R2: pausing or deleting an entry cancels its queued (unclaimed) occurrence only, in its own tenant", { skip }, () => withDb(async (db, clock) => {
+  const q = await queueOf(db, clock);
+  const source = { kind: "standing" as const, standingId: "standing-0123456789ab", occurrenceStart: "2026-11-26T10:10:00.000Z", title: "W" };
+  const a = await q.create("a", plan, "2026-11-26T11:10:00.000Z", { source, standingKey: "k1", actor: "standing", notBefore: "2026-11-26T10:08:00.000Z" });
+  const b = await q.create("b", plan, "2026-11-26T11:10:00.000Z", { source, standingKey: "k2", actor: "standing", notBefore: "2026-11-26T10:08:00.000Z" });
+  assert.equal(await q.cancelQueuedStanding("a", source.standingId, "user:u1"), 1);
+  assert.equal((await q.detail("a", a._id))?.state, "cancelled");
+  assert.equal((await q.detail("b", b._id))?.state, "queued");
 }));

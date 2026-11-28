@@ -203,3 +203,12 @@ test("D-265 W2: a job that fails before the door line has endedAt and no waiting
   const s = store.summary("a", id)!;
   assert.equal(s.state, "failed"); assert.equal(s.waitingAt, undefined); assert.equal(s.endedAt, "2026-10-14T10:00:00.000Z");
 }));
+test("D-266 R2: deps.env is added to the recorder's environment (standing jobs: LKB_ADMISSION_TIMEOUT_S); without it the env is unchanged", async () => {
+  const seen: NodeJS.ProcessEnv[] = [];
+  const deps = (extra?: Record<string, string>): ManualWorkerDeps => ({ schedule: () => () => {}, launch: async (_r, _a, env) => { seen.push(env); }, ...(extra ? { env: extra } : {}) });
+  await fixture(async (store, id) => { await runManualWorker("/root", store, "a", id, deps({ LKB_ADMISSION_TIMEOUT_S: "600", LKB_TENANT_ID: "evil" })); });
+  await fixture(async (store, id) => { await runManualWorker("/root", store, "a", id, deps()); });
+  assert.equal(seen[0]!.LKB_ADMISSION_TIMEOUT_S, "600");
+  assert.equal(seen[0]!.LKB_TENANT_ID, "a", "the job's tenant always wins");
+  assert.equal(seen[1]!.LKB_ADMISSION_TIMEOUT_S, process.env.LKB_ADMISSION_TIMEOUT_S);
+});

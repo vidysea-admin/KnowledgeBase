@@ -79,10 +79,11 @@ Not present and therefore new: password hashing, session store, mail sender, use
   |---|---|
   | `viewer` | `ask`, `search`, `citations`, `sessions`, `graph`, `gaps`, `calendar`, `sources` |
   | `member` | viewer + `ingest`, `whatsapp`, `whatsapp-link` (new) |
-  | `admin` | member + `user-admin` (new), `whatsapp-admin` (new), `join-rules`, `registration:approve`, `answer-policy:read`, `answer-policy:write` |
+  | `admin` | member + `user-admin` (new), `whatsapp-admin` (new), `join-rules`, `registration:approve`, `answer-policy:read`, `answer-policy:write`, `send-now` (since D-265 W1) |
 
-  No role ever receives `hosting`, `keys`, `jobs`, `operations:write`, `automation:*`, `send-now`,
-  `webhooks`, `gmail`: those stay API-key (operator) scopes. New scope names are added to
+  No role ever receives `hosting`, `keys`, `jobs`, `operations:write`, `automation:*`,
+  `webhooks`, `gmail`: those stay API-key (operator) scopes. (`send-now` was in this list until D-265 W1
+  gave it to `admin`; it covers "send bot now" and, since D-266, standing meetings.) New scope names are added to
   `scripts/lib/mint-scopes.mjs` `EXTRA_SCOPES` in one unit (A3 defines `user-admin`,
   `whatsapp-link`, `whatsapp-admin` together so no later unit edits that file).
 - **UA-9a Viewer is read-only by construction.** A session principal with role `viewer` is refused

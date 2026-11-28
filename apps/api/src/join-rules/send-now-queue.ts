@@ -14,6 +14,7 @@ import type { Db } from "mongodb";
 import { decodeAll, meetingIdentity } from "../../../../packages/ingest/src/join-policy/meeting-identity.js";
 import { CaptureJobDuplicate, CaptureJobQueue, terminalCaptureState } from "./capture-job-queue.js";
 import type { SendNowDeps, SendNowPlanValue } from "./send-now.js";
+import { createStandingMeetingsDeps } from "../standing-meetings/store.js";
 
 export const MAX_UNTIL_AHEAD_MS = 24 * 60 * 60 * 1000;
 const ISO_WITH_OFFSET = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/i;
@@ -87,12 +88,12 @@ export function createQueuedSendNowDeps(options: { db: Db; env: Record<string, s
   return {
     durableDispatch: true,
     plan,
-    async launch(tenantId, checked, until) {
+    async launch(tenantId, checked, until, actor) {
       owner(tenantId);
       const parsed = parseHostedUntil(until, now());
       if ("problem" in parsed) throw new Error("until refused at launch");
       await ready();
-      try { return { jobId: (await queue.create(tenantId, checked, parsed.iso))._id }; }
+      try { return { jobId: (await queue.create(tenantId, checked, parsed.iso, actor ? { actor } : {}))._id }; }
       catch (error) { if (error instanceof CaptureJobDuplicate) throw error; throw new Error("capture job could not be queued"); }
     },
     async status(tenantId, jobId) {
@@ -108,8 +109,10 @@ export function createQueuedSendNowDeps(options: { db: Db; env: Record<string, s
     manualJobs: {
       async list(tenantId) { owner(tenantId); return queue.list(tenantId); },
       async detail(tenantId, jobId) { owner(tenantId); return queue.detail(tenantId, jobId); },
-      async cancel(tenantId, jobId) { owner(tenantId); return queue.cancel(tenantId, jobId); },
+      async cancel(tenantId, jobId, actor) { owner(tenantId); return queue.cancel(tenantId, jobId, actor); },
     },
+    // D-266 R2: standing meetings share this host's tenants, database and queue.
+    standingMeetings: createStandingMeetingsDeps({ db: options.db, tenants, now }),
   };
 }
 

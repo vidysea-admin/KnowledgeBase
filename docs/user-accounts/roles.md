@@ -13,7 +13,7 @@ row, so a role change applies on the very next request. Scope names are the ones
 |---|---|
 | `viewer` | `ask`, `search`, `citations`, `sessions`, `graph`, `gaps`, `calendar`, `sources` |
 | `member` | everything `viewer` has, plus `ingest`, `whatsapp`, `whatsapp-link` (new) |
-| `admin` | everything `member` has, plus `user-admin` (new), `whatsapp-admin` (new), `join-rules`, `registration:approve`, `answer-policy:read`, `answer-policy:write`, `send-now` (added by D-265) |
+| `admin` | everything `member` has, plus `user-admin` (new), `whatsapp-admin` (new), `join-rules`, `registration:approve`, `answer-policy:read`, `answer-policy:write`, `send-now` (added by D-265; it covers "send bot now" and, since D-266, standing meetings on the meeting-bot page) |
 
 New scope names `user-admin`, `whatsapp-link`, `whatsapp-admin` were added to `EXTRA_SCOPES` in
 `scripts/lib/mint-scopes.mjs` together, so no later unit edits that file.

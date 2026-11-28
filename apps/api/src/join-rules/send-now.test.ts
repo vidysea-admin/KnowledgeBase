@@ -221,3 +221,22 @@ test("D-265 W2: the manual-jobs list carries waitingAt and endedAt (ISO only) an
     assert.ok(!JSON.stringify(body).includes("meet.google.com") && !JSON.stringify(body).includes("nonce"));
   } finally { await s.close(); }
 });
+
+test("D-266 actor: launch and cancel receive actorId(req.auth): the key id for a key, nothing for a key without an id", async () => {
+  const f = fake();
+  const launched: (string | undefined)[] = [], cancelled: (string | undefined)[] = [];
+  const JOB_ID = "send-now-20261128170536-abcdef";
+  const row = { jobId: JOB_ID, platform: "meet", state: "cancel-requested", requestedAt: "2026-11-28T11:35:36.000Z", updatedAt: "2026-11-28T11:35:36.000Z", joined: "unknown" } as const;
+  f.deps = { ...f.deps, durableDispatch: true, launch: async (_t, _p, _u, actor) => { launched.push(actor); return { jobId: JOB_ID }; },
+    manualJobs: { list: () => [], detail: () => row, cancel: (_t, _j, actor) => { cancelled.push(actor); return row; } } };
+  const keys = { ...KEYS, "id-key": { tenantId: "tenant-a", scopes: ["send-now"], keyId: "key-abc123" } };
+  const s = await startTestServer(buildTestDeps({ keyStore: fakeKeyStore(keys), calendar: { ...fakeCalendarReadDeps(), sendNow: f.deps } }));
+  try {
+    const post = (key: string, path: string, body: unknown) => fetch(`${s.baseUrl}${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${key}` }, body: JSON.stringify(body) });
+    assert.equal((await post("id-key", "/calendar/send-now", ok)).status, 202);
+    assert.equal((await post("a-key", "/calendar/send-now", { ...ok, meetingUrl: "https://meet.google.com/xyz-abcd-efg" })).status, 202);
+    assert.equal((await post("id-key", `/calendar/send-now/jobs/${JOB_ID}/cancel`, {})).status, 202);
+    assert.deepEqual(launched, ["key-abc123", undefined]);
+    assert.deepEqual(cancelled, ["key-abc123"]);
+  } finally { await s.close(); }
+});

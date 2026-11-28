@@ -14,6 +14,8 @@ export interface ManualWorkerDeps {
   recordArgs?: readonly string[];
   /** Every recorder output line, raw. The caller MUST redact before logging (the hosted queue worker does; the laptop path omits it). */
   onRecorderLine?(line: string): void;
+  /** Extra recorder environment (D-266 R2: LKB_ADMISSION_TIMEOUT_S=600 for standing jobs). Fixed values, never user input; LKB_TENANT_ID is always the job's. */
+  env?: Readonly<Record<string, string>>;
 }
 /** Admission evidence the worker reports with each progress write: "pending" until the recorder's admitted line. */
 export type JoinEvidence = "pending" | "yes" | "assumed";
@@ -93,7 +95,7 @@ export async function runManualWorker(root: string, store: ManualWorkerStore, te
     // stop it and 61 min of silence were recorded. A real end may stop the capture from SEND_NOW_END_GRACE_MS after launch.
     const endNotBefore = new Date(Math.min(until, store.now().getTime() + SEND_NOW_END_GRACE_MS)).toISOString();
     await deps.launch(root, ["record", plan.request.meetingUrl, "--until", req.until, "--end-not-before", endNotBefore, "--tenant", tenantId,
-      "--session-id", jobId, "--title", `manual ${req.platform}`, ...(deps.recordArgs ?? [])], { ...process.env, LKB_TENANT_ID: tenantId },
+      "--session-id", jobId, "--title", `manual ${req.platform}`, ...(deps.recordArgs ?? [])], { ...process.env, ...(deps.env ?? {}), LKB_TENANT_ID: tenantId },
       line => {
         try { deps.onRecorderLine?.(line); } catch { /* a log sink never affects the capture */ }
         // This fixed recorder line occurs after installCaptureControl and joiner setup. It is NOT admission evidence.

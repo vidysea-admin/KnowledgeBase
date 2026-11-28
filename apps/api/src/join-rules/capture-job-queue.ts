@@ -11,6 +11,10 @@
  * so the guard is atomic and survives restarts. A live job whose owner stopped writing for STALE_OWNER_MS is reaped
  * to `failed` (never restarted: one job never starts a second recorder). No URL or passcode leaves `summary`,
  * and a terminal row keeps none (meetingUrl is blanked on every terminal transition).
+ * D-266: `notBefore` holds a queued job back until its time (standing meetings queue a few minutes ahead); `source`
+ * says a standing entry made it and `standingKey` (unique, kept after the job ends) makes one job per occurrence;
+ * `actor` is who sent it (`user:<id>` for a website session, the key id for a key, "standing" for the schedule) and
+ * `cancelledBy` the first canceller. None of these is in the public summary.
  */
 import { randomBytes } from "node:crypto";
 import type { Collection, Db } from "mongodb";
@@ -35,7 +39,17 @@ export interface CaptureJobDoc {
   waitingAt?: string; endedAt?: string;
   /** `${tenantId}\u0000${meetingKey}` while live; absent once terminal. Unique (sparse). */
   activeKey?: string;
+  /** D-266: not claimable before this ISO instant. Absent on send-now rows and on rows from older APIs (claimable at once). */
+  notBefore?: string;
+  /** D-266 R2: made by a standing meeting entry, for the occurrence starting at occurrenceStart. */
+  source?: StandingJobSource;
+  /** D-266 R2: `${standingId}:${occurrenceStart}`; unique (sparse) and never unset, so an occurrence gets one job ever. */
+  standingKey?: string;
+  /** D-266: who sent the job / who first asked to cancel it (actor ids only, never an email). */
+  actor?: string; cancelledBy?: string;
 }
+export interface StandingJobSource { kind: "standing"; standingId: string; occurrenceStart: string; title: string }
+export interface CaptureJobCreateOptions { actor?: string; notBefore?: string; source?: StandingJobSource; standingKey?: string }
 /** yes = seen in the call; assumed = D-167 (no lobby signal on a non-Meet platform); no = ended with NO admission evidence recorded
  * (it includes reaped and cancelled jobs, so it means "never confirmed inside", not proof of refusal); unknown = not reported. */
 export type CaptureJoined = "yes" | "assumed" | "no" | "unknown";
@@ -48,6 +62,8 @@ export function joinedOf(doc: Pick<CaptureJobDoc, "joined" | "state">): CaptureJ
 export interface CaptureJobPlan { meetingUrl: string; meetingKey: string; platform: string }
 
 export class CaptureJobDuplicate extends Error { readonly code = "manual_duplicate"; constructor() { super("manual meeting already owned"); } }
+/** D-266 R2: this standing occurrence already has (or had) its job. */
+export class StandingOccurrenceExists extends Error { readonly code = "standing_occurrence_exists"; constructor() { super("standing occurrence already queued"); } }
 const isDuplicateKey = (error: unknown) => (error as { code?: number })?.code === 11000;
 /** Set on every terminal transition: an ended job keeps no meeting URL (it can carry a passcode). */
 const ended = (at: string) => ({ meetingUrl: "", endedAt: at });
@@ -62,6 +78,7 @@ export class CaptureJobQueue {
     await this.jobs.createIndex({ activeKey: 1 }, { unique: true, sparse: true, name: "one_live_job_per_meeting" });
     await this.jobs.createIndex({ state: 1, requestedAt: 1 }, { name: "claim_order" });
     await this.jobs.createIndex({ tenantId: 1, requestedAt: -1 }, { name: "tenant_recent" });
+    await this.jobs.createIndex({ standingKey: 1 }, { unique: true, sparse: true, name: "one_job_per_standing_occurrence" });
   }
 
   private iso(): string { return this.now().toISOString(); }
@@ -80,16 +97,26 @@ export class CaptureJobQueue {
     return result.modifiedCount;
   }
 
-  async create(tenantId: string, plan: CaptureJobPlan, untilIso: string): Promise<CaptureJobDoc> {
+  async create(tenantId: string, plan: CaptureJobPlan, untilIso: string, options: CaptureJobCreateOptions = {}): Promise<CaptureJobDoc> {
     await this.reap();
     const at = this.iso();
+    const { standingKey } = options;
+    const occurrenceTaken = async () => standingKey !== undefined && (await this.jobs.findOne({ standingKey }, { projection: { _id: 1 } })) !== null;
+    if (await occurrenceTaken()) throw new StandingOccurrenceExists();
     const doc: CaptureJobDoc = {
       _id: `send-now-${at.replace(/\D/g, "").slice(0, 14)}-${randomBytes(3).toString("hex")}`, tenantId,
       nonce: randomBytes(32).toString("hex"), meetingUrl: plan.meetingUrl, meetingKey: plan.meetingKey, platform: plan.platform,
       until: untilIso, requestedAt: at, updatedAt: at, state: "queued", cancelRequested: false, activeKey: activeKey(tenantId, plan.meetingKey),
+      ...(options.actor ? { actor: options.actor } : {}), ...(options.notBefore ? { notBefore: options.notBefore } : {}),
+      ...(options.source ? { source: options.source } : {}), ...(standingKey ? { standingKey } : {}),
     };
     try { await this.jobs.insertOne(doc); }
-    catch (error) { if (isDuplicateKey(error)) throw new CaptureJobDuplicate(); throw error; }
+    catch (error) {
+      if (!isDuplicateKey(error)) throw error;
+      // Which unique index refused it: the occurrence key (a concurrent tick won) or the one-live-job-per-meeting guard.
+      if (await occurrenceTaken()) throw new StandingOccurrenceExists();
+      throw new CaptureJobDuplicate();
+    }
     return doc;
   }
 
@@ -120,21 +147,31 @@ export class CaptureJobQueue {
   }
 
   /** Cancel intent. A queued job nobody claimed ends here; a claimed one is stopped by its owner. */
-  async cancel(tenantId: string, jobId: string): Promise<CaptureJobSummary | null> {
+  async cancel(tenantId: string, jobId: string, actor?: string): Promise<CaptureJobSummary | null> {
     if (!CAPTURE_JOB_ID.test(jobId)) return null;
-    const at = this.iso();
+    const at = this.iso(), by = actor ? { cancelledBy: actor } : {};
     await this.jobs.updateOne({ _id: jobId, tenantId, state: "queued", activeKey: { $exists: true } },
-      { $set: { state: "cancelled", cancelRequested: true, updatedAt: at, ...ended(at) }, $unset: { activeKey: "" } });
-    await this.jobs.updateOne({ _id: jobId, tenantId, activeKey: { $exists: true } }, { $set: { cancelRequested: true } });
+      { $set: { state: "cancelled", cancelRequested: true, updatedAt: at, ...by, ...ended(at) }, $unset: { activeKey: "" } });
+    // Only the FIRST cancel request of a claimed job records its actor (a repeat finds cancelRequested already true).
+    await this.jobs.updateOne({ _id: jobId, tenantId, activeKey: { $exists: true }, cancelRequested: false }, { $set: { cancelRequested: true, ...by } });
     return this.detail(tenantId, jobId);
   }
 
-  /** Worker side: atomically take the oldest queued job of a served tenant. */
+  /** D-266 R2: a paused or deleted standing entry takes back its queued occurrence; a claimed one is left to run (cancel it by hand). */
+  async cancelQueuedStanding(tenantId: string, standingId: string, actor?: string): Promise<number> {
+    const at = this.iso();
+    const result = await this.jobs.updateMany({ tenantId, state: "queued", activeKey: { $exists: true }, "source.standingId": standingId },
+      { $set: { state: "cancelled", cancelRequested: true, updatedAt: at, ...(actor ? { cancelledBy: actor } : {}), ...ended(at) }, $unset: { activeKey: "" } });
+    return result.modifiedCount;
+  }
+
+  /** Worker side: atomically take the oldest DUE queued job of a served tenant (notBefore absent, or reached). */
   async claimNext(ownerId: string, tenants: readonly string[]): Promise<CaptureJobDoc | null> {
     await this.reap();
     const at = this.iso();
     return this.jobs.findOneAndUpdate(
-      { state: "queued", activeKey: { $exists: true }, cancelRequested: false, tenantId: { $in: [...tenants] } },
+      { state: "queued", activeKey: { $exists: true }, cancelRequested: false, tenantId: { $in: [...tenants] },
+        $or: [{ notBefore: { $exists: false } }, { notBefore: { $lte: at } }] },
       { $set: { state: "launching", ownerId, claimedAt: at, updatedAt: at } },
       { sort: { requestedAt: 1 }, returnDocument: "after" },
     );

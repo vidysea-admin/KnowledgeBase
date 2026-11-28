@@ -28,6 +28,7 @@ import { createSemanticSearchRouter, type SemanticSearchDeps } from "./semantic-
 import { createGraphRouter, type GraphReadDeps } from "./routes/graph.js";
 import { createCalendarRouter, type CalendarReadDeps } from "./routes/calendar.js";
 import { createJoinRulesRouter, unavailableJoinRulesRouter } from "./join-rules/router.js";
+import { createStandingMeetingsRouter } from "./standing-meetings/router.js";
 import type { JoinRulesDeps } from "./join-rules/deps.js";
 import { createMeetingCandidatesRouter, type MeetingCandidatesDeps } from "./routes/meeting-candidates.js";
 import { createWhatsAppRouter, type WhatsAppRouteDeps } from "./routes/whatsapp.js";
@@ -162,6 +163,7 @@ export function createServer(deps: ServerDeps): Express {
   if (deps.route) app.use(createRouteRouter(deps.route, deps.routeOptions));
   if (deps.semanticSearch) app.use(createSemanticSearchRouter(deps.semanticSearch));
   app.use(createGraphRouter(deps.graph));
+  app.use(createStandingMeetingsRouter(deps.calendar.sendNow?.standingMeetings)); // D-266 R2, before /calendar/*
   app.use(createCalendarRouter(deps.calendar));
   app.use(deps.joinRules ? createJoinRulesRouter(deps.joinRules) : unavailableJoinRulesRouter());
   app.use(createMeetingCandidatesRouter(deps.meetingCandidates));

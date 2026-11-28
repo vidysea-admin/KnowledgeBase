@@ -169,3 +169,16 @@ describe("untilForServer", () => {
     expect(untilForServer(" noon ", now)).toBe("noon");
   });
 });
+
+test("D-266: the page mounts Standing meetings beside Send bot now, and the send-now copy says admins can send", async () => {
+  vi.spyOn(calendar, "listUpcomingMeetings").mockResolvedValue({ meetings: [] });
+  vi.spyOn(sessions, "listSessions").mockResolvedValue({ sessions: [] });
+  vi.spyOn(sessions, "listWebinarOperations").mockResolvedValue({ omitted: 0, operations: [] });
+  vi.stubGlobal("fetch", vi.fn(async (url: unknown) => json(200, String(url).includes("/calendar/standing-meetings") ? { meetings: [] } : {})));
+  render(<MemoryRouter><MeetingBotPage /></MemoryRouter>);
+  expect(await screen.findByRole("heading", { name: "Standing meetings" })).toBeInTheDocument();
+  expect(await screen.findByText("No standing meetings yet.")).toBeInTheDocument();
+  const copy = screen.getByRole("region", { name: "Send bot now" }).textContent!;
+  expect(copy).toContain("Admins can send it from here"); expect(copy).not.toContain("Requires a key with the send-now scope");
+  cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks();
+});

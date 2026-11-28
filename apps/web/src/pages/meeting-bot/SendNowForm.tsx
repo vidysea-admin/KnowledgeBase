@@ -92,7 +92,7 @@ export function SendNowForm({ apiKey }: { apiKey: string | null }): React.ReactE
   }
   return <section className="card" aria-label="Send bot now">
     <h2>Send bot now</h2>
-    <p>Send the bot to a meeting that is live now. Requires a key with the send-now scope. The server checks the link and end time and has the final say.</p>
+    <p>Send the bot to a meeting that is live now. Admins can send it from here (an API key with the send-now scope works too). The server checks the link and end time and has the final say.</p>
     <form onSubmit={submit}>
       <label htmlFor="send-now-url">Meeting URL</label>
       <input id="send-now-url" type="url" value={url} maxLength={2048} autoComplete="off" disabled={denied} onChange={e => setUrl(e.target.value)} />

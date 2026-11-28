@@ -10,6 +10,7 @@ import { PastSection } from "./meeting-bot/PastSection.js";
 import { OperationsSections } from "./meeting-bot/OperationsSections.js";
 import { DiscoveryStatus } from "./meeting-bot/DiscoveryStatus.js";
 import { SendNowForm } from "./meeting-bot/SendNowForm.js";
+import { StandingMeetingsSection } from "./meeting-bot/StandingMeetingsSection.js";
 import { BotPrivacyControls } from './meeting-bot/privacy/BotPrivacyControls.js';
 import { CaptureReadinessControls } from './meeting-bot/readiness/CaptureReadinessControls.js';
 import { RetentionSection, loadRetentionStatus } from './meeting-bot/RetentionSection.js';
@@ -32,6 +33,7 @@ export function MeetingBotPage(): React.ReactElement {
       <p>Upcoming meetings, capture in progress, webinar operations and past recordings.</p></div>
     <WriteScope>
       <SendNowForm apiKey={apiKey} />
+      <StandingMeetingsSection apiKey={apiKey} />
       <BotPrivacyControls apiKey={apiKey} />
       <CaptureReadinessControls apiKey={apiKey} />
     </WriteScope>
