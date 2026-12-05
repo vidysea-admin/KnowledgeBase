@@ -32,9 +32,20 @@ function install(win) {
     const [x, y, w, h] = (this.getAttribute("data-rect") ?? "0,0,100,20").split(",").map(Number);
     return { x, y, left: x, top: y, width: w, height: h, right: x + w, bottom: y + h };
   };
-  Object.defineProperty(win.HTMLElement.prototype, "innerText", { get() {
-    const copy = this.cloneNode(true); copy.querySelectorAll("script,style").forEach(n => n.remove()); return copy.textContent;
-  } });
+  // Like a browser's innerText: block elements and <br> break lines (adjacent blocks never glue), and hidden subtrees and
+  // script/style are left out.
+  const BLOCK = new Set(["P", "DIV", "LI", "TD", "TH", "TR", "TABLE", "UL", "OL", "H1", "H2", "H3", "H4", "H5", "H6", "SECTION",
+    "HEADER", "FOOTER", "MAIN", "ASIDE", "FORM", "FIELDSET", "LEGEND", "ARTICLE", "NAV"]);
+  const walk = n => {
+    if (n.nodeType === 3) return n.data;
+    if (n.nodeType !== 1 || n.tagName === "SCRIPT" || n.tagName === "STYLE") return "";
+    if (n.tagName === "BR") return "\n";
+    const style = win.getComputedStyle(n);
+    if (n.hidden || style.display === "none" || style.visibility === "hidden") return "";
+    const inner = [...n.childNodes].map(walk).join("");
+    return BLOCK.has(n.tagName) ? `\n${inner}\n` : inner;
+  };
+  Object.defineProperty(win.HTMLElement.prototype, "innerText", { get() { return walk(this); } });
   const click = win.HTMLElement.prototype.click;
   win.HTMLElement.prototype.click = function () { clicks++; return click.call(this); };
 }

@@ -348,3 +348,103 @@ def test_cycle2_any_shown_foreign_frame_anywhere_stops_unless_it_is_the_invisibl
     own = page().replace("</main>", '<iframe src="https://us02web.zoom.us/static/frame"></iframe></main>')
     assert attempt(own)[0]["status"] == "submitted", "a same-host frame outside the form is not foreign"
     assert attempt(page().replace("</body>", BADGE + "</body>"))[0]["status"] == "submitted", "the invisible badge is allowed"
+
+
+# ---- D-271 fix cycle 1: both review probe sets (scratchpad d271a probe_a..d, d271b p.js), local fixtures only ----
+def outside_html(html):
+    return page().replace("</form>", "</form>" + html)
+
+
+# Paid pages: stop with 0 clicks even OUTSIDE the registration form.
+D271_STOP_OUTSIDE = [
+    "<p>Pay 499 to join</p>", "<p>Entry 49/-</p>", "<p>Book your seat for 499</p>", "<p>Seat 1.5k</p>", "<p>Enrollment: 499 only</p>",
+    "<p>Rs. 1,000</p>", "<p>₹ 499/-</p>", "<p>FREE* (*₹99 processing)</p>", "<div>$</div><div>49</div>", "<span>$</span><span>49</span>",
+    "<p>49<br>USD</p>", "<input type=text value='$49' readonly>", "<div data-price='499'>Seat</div>",
+    "<button type=button>Register &amp; Pay</button>", "<p>This is a paid webinar</p>", "<p>Premium paid webinar for members</p>",
+    "<p>Not free: members only</p>", "<p>Free for 7 days, then billed monthly</p>", "<p>Plan: nine nine nine rupees</p>", "<p>Rp 50.000</p>",
+    "<p>৳500</p>", "<p>₦500</p>", "<p>₨ 500</p>", "<p>₫500</p>", "<p>500 kr</p>", "<p>＄４９</p>",
+    "<p>Processing fee applies</p>", "<p>Convenience fee extra</p>", "<p>Apple Pay accepted</p>", "<p>Powered by Razorpay</p>",
+    "<p>Secured by Stripe</p>", "<p>GPay / PhonePe accepted</p>", "<p>Paytm and Google Pay</p>", "<p>Bank transfer details: acct 1234</p>",
+    "<p>Invoice will be sent</p>", "<p>Monthly subscription</p>", "<p>A paid masterclass</p>", "<p>Then pay on arrival</p>",
+    "<p>Tuition fee applies, pay at door</p>", "<p>Order total 5</p>", "<p>Only 9.99</p>", "<p>Fee: 2000</p>",
+    "<table><tr><th>Ticket</th><th>Price</th></tr><tr><td>Standard</td><td>499</td></tr></table>",
+    "<select><option>VIP $99</option></select>", "<p>Pay 20 percent</p>", "<p>fee: 500</p>", "<p>tuition fees are 12,000 per year</p>",
+    # by design (D-271): a currency amount anywhere stops, even a scholarship amount
+    "<p>Scholarships worth up to $50,000 available</p>",
+]
+
+
+@pytest.mark.parametrize("html", D271_STOP_OUTSIDE)
+def test_d271c_paid_pages_stop_outside_the_form(html):
+    stopped(*attempt(outside_html(html)), "payment")
+
+
+# Inside the registration form: in-form words and controls stop with 0 clicks.
+D271_STOP_IN_FORM = [
+    '<label for=s>Choose</label><select id=s><option>Standard</option><option>VIP $99</option></select>',
+    '<label><input type=radio name=t> Standard</label><label><input type=radio name=t> VIP</label><p>Ticket</p>',
+    "<p>Admission: general</p>", "<p>Premium membership required</p>", "<p>Subscribe for monthly plan</p>", "<p>Upgrade to VIP seat</p>",
+    "<p>Ticket</p>", "<input type=radio name=t><p>Ticket</p>", "<span>Standard</span><p>Ticket</p>", "<p>Standard</p><p>Ticket</p>",
+    "<p>Ticket</p><p>Standard</p>", '<label for=s>Ticket type</label><select id=s><option>Standard</option><option>VIP</option></select>',
+    "<label><input type=radio name=t> Ticket Standard</label>", "<p>Total due 99</p>", "<p>Order total</p>",
+    "<fieldset><legend>Billing</legend></fieldset>", "<p>Enrolment closes soon</p>", "<p>Invoice to your company</p>",
+    "<button type=button>Buy</button>", "<button type=button>Proceed to checkout</button>",
+]
+
+
+@pytest.mark.parametrize("extra", D271_STOP_IN_FORM)
+def test_d271c_in_form_payment_signals_stop(extra):
+    stopped(*attempt(page(extra)), "payment")
+
+
+def _no_form(html):
+    return html.replace("<form", "<div").replace("</form>", "</div>").replace('onsubmit="return false"', "")
+
+
+@pytest.mark.parametrize("html", [
+    page().replace("</main>", "<form><label for=c>Card</label><input id=c name=cardnum></form></main>"),
+    page().replace("</main>", "<form><input name=upi_id></form></main>"),
+    page().replace("</main>", "<form><input id=amount></form></main>"),
+    page().replace("</main>", "<form><label for=c>Card</label><input id=c name=cardnum><p>Order total 5</p></form></main>"),
+    page().replace("<main", "<form id=pay><p>Total due: 99</p><input name=q></form><main"),
+    _no_form(page("<p>Fees apply</p>")),
+    _no_form(page()).replace("</main>", "<p>Tuition fee applies, pay at door</p></main>"),
+])
+def test_d271c_second_payment_form_and_formless_pages_stop(html):
+    stopped(*attempt(html), "payment")
+
+
+# Free pages: register (one click).
+D271_REGISTER_OUTSIDE = [
+    "Dec 12, 2026 07:00 PM India", "Topics: tuition fees, scholarships, cost of living in Canada",
+    "Session 2 of 4: fee waiver deadline 15 March", "fee waiver deadline 15 March", "Class of 2027 tuition", "Top 10 universities and tuition",
+    "Study in Canada 2027: tuition and costs, Dec 12, 2026", "Cost of living in Canada 12 Dec 2026", "Join us on 12 December to learn about tuition",
+    "Agenda: 1. Intro 2. Scholarships 3. Tuition fees 4. Q&amp;A", "Free ticket", "Free webinar. Tickets are limited to 500 seats",
+    "Learn about the cost of studying in the UK. 7:00 PM IST", "Free webinar, no fee", "no cost to attend, 100 seats",
+    "Registration is free. Hosted by Dr. Rao, 15 years experience; tuition planning", "contribute 5 minutes", "Zoom privacy statement. Costs ... 2026",
+    "Registration fee applies", "Then pay attention to deadlines",
+    "The registration fee applies to all attendees of the session on the 12th... " + "x" * 50 + " 5",
+    "Join 1,000 students from 25 countries; tuition guidance",
+]
+# Deliberately left registering (no money-shaped number, no payment phrase, nothing the guard can see):
+D271_REGISTER_KNOWN = [
+    outside_html("<table><tr><td>Standard</td><td>499</td></tr></table>"),  # bare number, table has no pay word
+    outside_html("<p class=x>Join today</p><style>.x::after{content:' $49'}</style>"),  # CSS-generated text is not page text
+    outside_html("<img src=price499.png>"),  # a file name is not text
+    outside_html("<select><option>Standard 499</option></select>"),  # bare number, no pay word
+    page('<label for=s>Choose</label><select id=s><option>Standard</option><option>VIP</option></select>'),  # no price anywhere
+    page('<label><input type=radio name=t> Standard</label><label><input type=radio name=t> VIP</label>'),  # no price anywhere
+    page('<label for=s>Choose</label><select id=s><option>Ticket Standard</option></select>'),  # option text is not scanned in-form (D-271 E)
+    page().replace(">Register</button>", ">Register</button><button type=button>Proceed</button>"),  # "Proceed" alone is not payment
+    outside_html("<p>Four ninety nine only</p>"),  # number words without a currency
+    outside_html("<p style='display:none'>$49</p>"),  # hidden text; the re-check before the click catches it if it appears
+    page().replace('<main id="page">', '<aside>Tickets: Standard / VIP</aside><main id="page">'),  # bare word outside the form
+    page('<div class="privacy-terms">Fees and charges per our terms</div>'),  # privacy/terms block inside the form is not scanned
+    _no_form(page()).replace("</main>", "<p>x</p></main>"),
+]
+
+
+@pytest.mark.parametrize("html", [outside(text) for text in D271_REGISTER_OUTSIDE] + D271_REGISTER_KNOWN)
+def test_d271c_free_pages_register(html):
+    result, sb = attempt(html)
+    assert result["status"] == "submitted" and sb.last["clicks"] == 1, result

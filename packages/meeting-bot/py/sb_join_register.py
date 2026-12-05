@@ -170,7 +170,8 @@ def register_form(sb, instructions, script_isolated=False, policy_check=None, cd
 FILL_CLICK_JS = r"""
 const i = arguments[0], action = arguments[1];
 const stop = reason => ({status:'action_required', reason, submissionDisposition:'not-attempted'});
-const low = v => String(v || '').normalize('NFKC').replace(/[\u00ad\u180e\u200b-\u200f\u2060-\u2064\ufeff]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+const norm = v => String(v || '').normalize('NFKC').replace(/[\u00ad\u180e\u200b-\u200f\u2060-\u2064\ufeff]/g, '').toLowerCase();
+const low = v => norm(v).replace(/\s+/g, ' ').trim();
 const shown = el => { for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
   if (n.hidden || n.getAttribute('aria-hidden') === 'true') return false;
   const s = getComputedStyle(n); if (s.display === 'none' || s.visibility === 'hidden') return false; }
@@ -210,24 +211,64 @@ const bframe = el => /recaptcha\/(?:api2|enterprise)\/bframe/.test(low(el.src));
 const challenge = () => [...document.querySelectorAll('iframe')].some(el => CAPTCHA.test(low(el.src)) && !badge(el) && (bframe(el) ? seen(el) : sized(el))) ||
   [...document.querySelectorAll('.g-recaptcha,.h-captcha,.cf-turnstile,[data-sitekey]')].some(el => !badge(el) && el.getAttribute('data-size') !== 'invisible' && sized(el)) ||
   /captcha (?:check |verification |validation )?(?:failed|error|invalid|expired)|(?:failed|invalid|incorrect) captcha|please (?:complete|solve|verify) the (?:captcha|security check|challenge)|verify (?:that )?you(?:'re| are) (?:a )?human|are you a robot|unusual traffic/.test(text());
-// D-271 (narrows D-268 cycle 2): text is NFKC-normalised with zero-width characters removed (low) and covers visible text
-// plus alt, aria-label and title. PAY stops ANYWHERE on the page: an amount next to a currency symbol, code or word (either
-// order, glued or spaced, digits or number words), a fee/price/cost/charge-type word within ~40 characters of a number,
-// payment phrases, and card fields. FORM_PAY (the bare fee words) stops only inside the registration form, so a free
-// webinar whose description talks about tuition fees still registers.
-const PAY = /(?:credit|debit) card|card number|pay now|proceed to pay|checkout|paid event|amount due|buy tickets?|purchase|\bpayments?\b|\bpaypal\b|\bupi\b|[$€£₹¥₩₱฿]\s?\d|(?:^|[^a-z])(?:usd|inr|eur|gbp|cad|aud|nzd|chf|jpy|cny|sgd|hkd|aed|zar|myr|idr|rs|rp)\.?\s?\d|\d\s?(?:[$€£₹¥]|(?:usd|inr|eur|gbp|cad|aud|nzd|chf|jpy|cny|sgd|hkd|aed|zar|myr|idr|rs|rp)(?![a-z]))|(?:\d|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|lakh|crore))\s?(?:dollars?|euros?|rupees?|yen|bucks)\b|\b(?:dollars?|euros?|rupees?|yen|bucks)\s?\d|\b(?:fees?|prices?|priced|pricing|costs?|costing|charges?|charged|chargeable|tuition|donations?|contributions?|tickets?)\b[^\d]{0,40}\d|\d[^\d]{0,40}\b(?:fees?|prices?|priced|pricing|costs?|costing|charges?|charged|chargeable|tuition|donations?|contributions?|tickets?)\b/;
-const FORM_PAY = /\b(?:fees?|tuition|costs?|costing|prices?|priced|pricing|charges?|charged|chargeable|payable|pay|paid|donations?|donate|contributions?|tickets?)\b/;
-const attrText = els => els.filter(shown).map(el => low([el.getAttribute('alt'), el.getAttribute('aria-label'), el.getAttribute('title'),
-  el.getAttribute('placeholder'), el.tagName === 'INPUT' && /^(?:submit|button)$/i.test(el.type) ? el.value : ''].join(' '))).join(' ');
-const payText = () => text() + ' ' + attrText([...document.querySelectorAll('[alt],[aria-label],[title]')]);
-// The registration form: the <form> holding the email field, else the nearest element holding every filled field and the button.
+// D-271 (fix cycle 1). Page text keeps its line breaks (norm) so list markers can be told apart. money() stops ANYWHERE:
+//  PAY on the raw text: payment phrases and processors, and an amount next to a currency symbol, code or word;
+//  SHAPE after unnoise() strips dates, times, years, ordinals, list markers and counts: 49/-, 1.5k, 20 lakh, 1,000, or a
+//  2+ digit number within 40 characters of a pay word ("total", "subtotal", "due": any digit).
+// Also anywhere: a table holding a pay word and a number, a data-price attribute, a buy/pay button, a second form with a
+// card/amount/UPI input. FORM_PAY (bare fee words) stops only inside the registration form (formText).
+const CUR = 'usd|inr|eur|gbp|cad|aud|nzd|chf|jpy|cny|sgd|hkd|aed|zar|myr|idr|rs|rp|kr|sek|nok|dkk|pln|brl|mxn|php|thb|ngn|bdt|pkr|lkr|npr';
+const NUMW = 'one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|lakh|crore';
+const MONEYW = 'dollars?|euros?|rupees?|yen|bucks';
+const PAYW = 'pay|paid|fees?|prices?|costs?|charges?|tuition|tickets?|book|seats?|enrol(?:l)?(?:ment)?s?|admissions?|registration|entry|total|subtotal|due|order|rate|only|donations?|contributions?';
+const MONTHS = String.raw`(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b\.?`;
+const COUNTS = 'seats|spots|universities|colleges|countries|years|months|weeks|days|minutes|mins|hours|hrs|speakers|students|attendees|people|participants|sessions|members|schools|courses|experts';
+const PAY = new RegExp(String.raw`(?:credit|debit) card|card number|pay now|proceed to (?:pay|checkout)|checkout|paid event|amount due|buy tickets?|purchase|\bpayments?\b|\bpaypal\b|\bupi\b|\bstripe\b|razorpay|\bpaytm\b|phonepe|\bgpay\b|google pay|apple pay|bank transfer|\binvoic\w*|\bbilled\b|\bbilling\b|\bsubscriptions?\b|\bpaid (?:webinar|session|seminar|workshop|course|class|masterclass)|\bnot free\b|(?:processing|handling|convenience) fees?|\bpay (?:on arrival|at (?:the )?(?:door|venue))|(?:register|enrol\w*|book|sign up) (?:&|and) pay\b|[$€£₹¥₩₱฿৳₦₫₺₴₽₲₵]\s?\d|(?:^|[^a-z])(?:${CUR})\.?\s?\d|\d\s?(?:[$€£₹¥]|(?:${CUR})(?![a-z]))|(?:\d|\b(?:${NUMW}))\s?(?:${MONEYW})\b|\b(?:${MONEYW})\s?\d`);
+const SHAPE = new RegExp(String.raw`\d\s?\/-|\b\d+(?:\.\d+)?\s?(?:k|lakhs?|lacs?|crores?|cr)\b|\b\d{1,3}(?:,\d{3})+\b|\b(?:${PAYW})\b[^\d]{0,40}\d(?:[.,]?\d)+|\d(?:[.,]?\d)+[^\d]{0,40}\b(?:${PAYW})\b|\b(?:total|subtotal|due)\b[^\d]{0,10}\d`);
+const unnoise = t => t.replace(/^\s*\d+[.)](?=\s)/gm, ' ')
+  .replace(/\b\d{1,2}:\d{2}(?:\s*(?:am|pm)\b)?|\b\d{1,2}(?:\.\d{2})?\s*(?:am|pm)\b/g, ' ')
+  .replace(new RegExp(String.raw`\b\d{1,2}(?:st|nd|rd|th)?\s*(?:of\s+)?${MONTHS}|\b${MONTHS}\s*\d{1,2}(?:st|nd|rd|th)?\b`, 'g'), ' ')
+  .replace(/(?<!\b(?:fees?|prices?|costs?|charges?|total|subtotal|due|pay|amount)\s*[:=-]?\s*)\b(?:19|20)\d\d\b/g, ' ')
+  .replace(/\b(?:session|part|week|day|module|step|lesson|chapter|round|batch|phase)\s*#?\d+\b|\b\d+\s*of\s*\d+\b|\btop\s+\d+\b/g, ' ')
+  .replace(new RegExp(String.raw`\b\d[\d,.]*\+?\s*(?:k\s*)?(?:${COUNTS})\b`, 'g'), ' ');
+const flat = t => t.replace(/\s+/g, ' ').trim();
+const money = t => PAY.test(flat(t)) || SHAPE.test(flat(unnoise(t)));
+const FORM_PAY = /\b(?:fees?|tuition|costs?|costing|prices?|priced|pricing|charges?|charged|chargeable|payable|pay|paid|donations?|donate|contributions?|tickets?|premium|subscri\w*|upgrade\w*|membership|admissions?|enrol\w*|billing|invoic\w*|total)\b/;
+const attrs = el => [el.getAttribute('alt'), el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('placeholder'),
+  el.tagName === 'INPUT' && /^(?:submit|button)$/i.test(el.type) ? el.value : ''].filter(Boolean).map(norm).join('\n');
+const own = v => [i.operator.firstName, i.operator.lastName, i.operator.firstName + ' ' + i.operator.lastName, i.operator.email, i.operator.organization].includes(v);
+const payText = () => [norm(document.body ? document.body.innerText || document.body.textContent : ''),
+  ...[...document.querySelectorAll('[alt],[aria-label],[title],[placeholder],input[type=submit],input[type=button]')].filter(shown).map(attrs),
+  ...[...document.querySelectorAll('input:not([type]),input[type=text],input[type=number],input[type=search]')]
+    .filter(el => shown(el) && el.value && !own(el.value)).map(el => norm(el.value))].join('\n');
+const payWord = new RegExp(String.raw`\b(?:${PAYW})\b`);
+const elsewhere = form => [...document.querySelectorAll('table')].filter(shown).some(tb => {
+    const t = flat(unnoise(norm(tb.innerText || tb.textContent))); return payWord.test(t) && /\d(?:[.,]?\d)+/.test(t); }) ||
+  [...document.querySelectorAll('[data-price],[data-amount],[data-cost],[data-fee]')].some(el =>
+    [...el.attributes].some(a => /^data-(?:price|amount|cost|fee)$/.test(a.name) && /\d/.test(a.value))) ||
+  [...document.querySelectorAll('button, input[type=submit], input[type=button], [role=button]')].some(b => shown(b) &&
+    /\b(?:buy|pay|purchase|checkout|add to cart)\b/.test(low(b.tagName === 'INPUT' ? b.value : b.textContent))) ||
+  [...document.querySelectorAll('form')].some(f => f !== form && [...f.querySelectorAll('input, select, textarea')].some(el =>
+    /card|cc-|cvv|cvc|amount|upi/.test(low([el.name, el.id, el.getAttribute('autocomplete')].join(' ')))));
+// The registration form: the <form> holding the email field, else the nearest element holding every filled field and the
+// button. Option text and privacy/footer/terms blocks are not scanned; a scope that would be the whole page narrows to the
+// labels, legends and placeholders of the filled fields and the button.
+const SKIP = /privacy|footer|terms/;
+const skipped = (el, scope) => { for (let n = el; n && n !== scope.parentElement; n = n.parentElement)
+  if (['OPTION', 'SCRIPT', 'STYLE'].includes(n.tagName) || SKIP.test(low(String(n.getAttribute('class') || '') + ' ' + n.id))) return true;
+  return false; };
 const formText = (form, map, button) => {
   let scope = form;
   if (!scope) { scope = button.parentElement; while (scope && !Object.values(map).every(el => scope.contains(el))) scope = scope.parentElement; }
-  scope = scope || document.body;
-  const fields = [...scope.querySelectorAll('input, select, textarea')];
-  return [low(scope.innerText || scope.textContent), attrText([scope, ...scope.querySelectorAll('*')]), low(button.textContent || button.value),
-    ...fields.flatMap(el => [...(el.labels || [])].map(l => low(l.textContent)))].join(' ');
+  const fields = Object.values(map), legend = el => { const f = el.closest('fieldset'), l = f && f.querySelector('legend'); return l ? l.textContent : ''; };
+  const parts = [...fields.flatMap(el => [...(el.labels || [])].map(l => l.textContent)), ...fields.map(el => el.getAttribute('placeholder')),
+    ...fields.map(legend), button.textContent || button.value];
+  if (!scope || scope === document.body || scope === document.documentElement) return parts.map(low).join(' | ');
+  const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) if (n.parentElement && shown(n.parentElement) && !skipped(n.parentElement, scope)) parts.push(n.data);
+  for (const el of [scope, ...scope.querySelectorAll('*')]) if (shown(el) && !skipped(el, scope)) parts.push(attrs(el));
+  for (const el of scope.querySelectorAll('input, select, textarea')) parts.push(...[...(el.labels || [])].map(l => l.textContent));
+  return parts.map(low).join(' | ');
 };
 const STRONG = /^(?:register(?: now)?|reserve (?:my |your )?(?:spot|seat)|complete registration|confirm registration|register for (?:this|the) (?:webinar|meeting|event))$/;
 const WEAK = /^(?:submit|sign up)$/;
@@ -238,7 +279,7 @@ const gather = () => {
   if (/registration (?:is |has )?(?:closed|ended)|no longer accepting registrations?|registration is full|this (?:webinar|meeting|event) has (?:ended|expired)/.test(page)) return stop('closed');
   if ([...document.querySelectorAll('input[type=password]')].some(shown) || /(?:sign|log) ?in to (?:register|continue|join)|please (?:sign|log) ?in/.test(page)) return stop('login');
   if (challenge()) return stop('captcha_challenge');
-  if (document.querySelector('input[autocomplete^="cc-"]') || PAY.test(payText())) return stop('payment');
+  if (document.querySelector('input[autocomplete^="cc-"]') || money(payText())) return stop('payment');
   const map = {};
   // D-268 cycle 2: consent boxes count even when the input itself is hidden behind a styled label; custom widgets and
   // contenteditable fields the bot cannot fill stop as unknown fields when required.
@@ -269,7 +310,7 @@ const gather = () => {
     const label = low(b.tagName === 'INPUT' ? b.value : b.textContent).replace(/[.!>→]+$/, '').trim();
     return STRONG.test(label) || (WEAK.test(label) && sameForm && form.contains(b)); });
   if (buttons.length !== 1) return stop('submit_mismatch');
-  if (FORM_PAY.test(formText(form, map, buttons[0]))) return stop('payment');
+  if (elsewhere(form) || FORM_PAY.test(formText(form, map, buttons[0]))) return stop('payment');
   // D-268 cycle 2: any shown foreign frame anywhere on the page stops; only the invisible reCAPTCHA badge / size=invisible
   // frames, and the bframe popup (judged by challenge() above), are allowed.
   for (const f of document.querySelectorAll('iframe')) {
