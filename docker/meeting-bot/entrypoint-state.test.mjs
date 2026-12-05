@@ -29,7 +29,7 @@ echo "gcloud $*" >> "$STUB_LOG"
 R="$STUB_BUCKET_DIR"
 # a hung call: either every call once the hang file exists, or the calls that match STUB_HANG_MATCH once the pipeline stub is up
 if [ -e "$STUB_DIR/hang-gcloud" ]; then sleep 20; exit 1; fi
-if [ -n "\${STUB_HANG_MATCH:-}" ] && [ -e "$STUB_DIR/ready" ]; then case "$*" in *"$STUB_HANG_MATCH"*) sleep 20; exit 1 ;; esac; fi
+if [ -n "\${STUB_HANG_MATCH:-}" ] && [ -e "$STUB_DIR/ready" ]; then case "$*" in *"$STUB_HANG_MATCH"*) if [ -n "\${STUB_HANG_IGNORE_TERM:-}" ]; then trap "" TERM; fi; sleep 20; exit 1 ;; esac; fi
 [ "$1" = storage ] || { echo "stub gcloud: only 'storage' is supported: $*" >&2; exit 2; }
 shift; sub="$1"; shift
 if [ "$sub" = objects ]; then sub="$1"; shift; fi
@@ -76,6 +76,7 @@ case "$sub" in
          if [ -n "$match" ] && [ "$match" != "$(gen_of "$f")" ]; then precond; fi
          mkdir -p "$(dirname "$f")"; cp "$a1" "$f.tmp"; mv "$f.tmp" "$f"; g="$(next_gen)"; echo "$g" > "$f.gen"
          case "$f" in */state.tar.gz) cp "$f" "$f.hist-$g"
+           if [ -n "\${STUB_RENEW_AFTER_UPLOAD:-}" ]; then echo "$(next_gen)" > "$R/testbucket/recorder/lease.gen"; fi   # a renewal: same body, new generation
            if [ -n "\${STUB_STEAL_AFTER_UPLOAD:-}" ]; then   # another instance takes the lease right after the final upload
              printf 'holder=intruder
 expires=%s
@@ -591,11 +592,13 @@ test('B4-C7 attendance loop: one tick per interval, never --watch, ticks never o
     assert.ok(!log.some((l) => l.startsWith('OVERLAP')), 'ticks never overlap');
     assert.match(r.out, /tick failed \(exit 3\)/, 'the failing tick is logged with its exit code');
     // D-265 W4 deploy script reads these: a start marker before each tick, mirrored by the finish line
-    const marks = r.out.split(/\r?\n/).filter((l) => /^\[bot-state\] attendance tick (started|finished \(exit 0\))$/.test(l));
-    assert.ok(marks.length >= 2, `both markers appear: ${marks.join(' | ')}`);
-    assert.equal(marks[0], '[bot-state] attendance tick started', 'the first marker is the start of the first tick');
-    assert.equal(marks[1], '[bot-state] attendance tick finished (exit 0)', 'and the finish line of that tick follows it');
-    assert.ok((r.out.match(/attendance tick started/g) ?? []).length >= ticks.length - 1, 'one start marker per tick');
+    const marks = r.out.split(/\r?\n/).filter((l) => /^\[bot-state\] attendance tick (started|finished \(exit \d+\))$/.test(l));
+    assert.ok(marks.length >= 6, `three ticks, each with both markers: ${marks.join(' | ')}`);
+    assert.ok(marks.every((l, k) => (k % 2 === 0) === (l === '[bot-state] attendance tick started')), `started and finished strictly alternate: ${marks.join(' | ')}`);
+    assert.equal(marks.length % 2, 0, 'every started has its finished (also for a tick ended by SIGTERM)');
+    assert.ok(marks.includes('[bot-state] attendance tick finished (exit 0)'), 'a clean tick');
+    assert.ok(marks.includes('[bot-state] attendance tick finished (exit 3)'), 'a failing tick is paired too');
+    assert.ok(marks.filter((l) => l.endsWith('started')).length >= ticks.length - 1, 'one start marker per tick');
     const startsAfterFail = ticks.length >= 3;
     assert.ok(startsAfterFail, 'the loop continued after the failing tick');
     const rec = calls(w, /recordings\/rec-1\.webm/);
@@ -625,7 +628,7 @@ test('hosted-send-now: LKB_SEND_NOW_QUEUE=1 alone loops the queue worker (never 
   const w = world();
   try {
     const r = w.runWithTerm(w.bucketEnv({LKB_SEND_NOW_QUEUE: '1', LKB_ATTENDANCE_INTERVAL_S: '2', STUB_NODE_SLEEP: '1', STUB_TICK_WRITE: '1', LKB_LEASE_TTL_S: '60'}),
-      {pre: '0.5', waitEnds: 3, timeout: 150000});
+      {pre: '0.5', waitEnds: 6, timeout: 150000});   // each loop is now two node runs (D-266 standing tick, then the worker)
     assert.ok(r.status === 0 || r.status === 143, `exit ${r.status}: ${r.out}`);
     const calls_ = nodeCalls(w);
     const queue = calls_.filter((l) => l.includes('queue-worker.ts'));
@@ -645,7 +648,7 @@ test('hosted-send-now: with an attendance account the queue step follows each ti
   try {
     const r = w.runWithTerm(w.env({LKB_SEND_NOW_QUEUE: '1', LKB_ATTENDANCE_ACCOUNT: 'bot@example.org', LKB_ATTENDANCE_INTERVAL_S: '2', STUB_NODE_RC: '1'}), {pre: '5'});
     assert.ok(r.status === 0 || r.status === 143 || r.status === 1, `exit ${r.status}: ${r.out}`);
-    const seq = nodeCalls(w).filter((l) => !l.includes('setup.mjs')).map((l) => l.includes('queue-worker.ts') ? 'Q' : l.includes('--calendar-attendance-account') ? 'T' : '?');
+    const seq = nodeCalls(w).filter((l) => !l.includes('setup.mjs') && !l.includes('standing-tick.ts')).map((l) => l.includes('queue-worker.ts') ? 'Q' : l.includes('--calendar-attendance-account') ? 'T' : '?');
     assert.ok(seq.length >= 4 && seq.length <= 8, `bounded by the interval, not a spin: ${seq.join('')}`);
     assert.match(seq.join(''), /^(TQ)+T?$/, `tick then queue, alternating: ${seq.join('')}`);
     assert.match(r.out, /queue step failed \(exit 1\)/);
@@ -1078,7 +1081,7 @@ test('plan A4 (D-257): a missing or wrong setting stops the start with the setti
   try {
     const env = w.env({LKB_SEND_NOW_QUEUE: '1', LKB_SEND_NOW_TRANSCRIBE: '0', LKB_ATTENDANCE_INTERVAL_S: '2', STUB_NODE_SLEEP: '1'});
     delete env.GEMINI_API_KEY;
-    const r = w.runWithTerm(env);
+    const r = w.runWithTerm(env, {waitEnds: 2, timeout: 120000});   // the standing tick (D-266) runs first, then the worker
     assert.doesNotMatch(r.out, /bot-settings/, r.out);
     assert.ok(nodeCalls(w).some((l) => l.includes('queue-worker.ts')), 'the queue worker started');
   } finally { w.cleanup(); }
@@ -1090,7 +1093,7 @@ test('plan A4 (D-257): a missing or wrong setting stops the start with the setti
     try {
       const env = w2.env({...extra, LKB_ATTENDANCE_INTERVAL_S: '2', STUB_NODE_SLEEP: '1'});
       for (const k of drop) delete env[k];
-      const r = w2.runWithTerm(env);
+      const r = w2.runWithTerm(env, {waitEnds: 2, timeout: 120000});
       assert.doesNotMatch(r.out, /bot-settings/, `${label}: ${r.out}`);
       assert.ok(nodeCalls(w2).some((l) => l.includes(worker)), `${label}: ${worker} started`);
     } finally { w2.cleanup(); }
@@ -1145,7 +1148,7 @@ test('D-265 W3 (a) SIGTERM: after the final state upload the lease is deleted wi
     assert.ok(log.some((l) => /^gcloud storage rm gs:\/\/testbucket\/recorder\/lease --if-generation-match=\d+$/.test(l)), 'the delete is conditional');
     assert.equal(leaseReadsAfter(w, iUp).length, 0, 'no lease re-read after the upload: the generation the snapshot saw is reused');
     assert.equal(existsSync(w.bucketFile('lease')), false, 'lease released');
-    assert.match(r.out, /lease released/);
+    assert.match(r.out, /lease released in \d+s/, 'the release logs how long it took');
   } finally { w.cleanup(); }
 });
 
@@ -1186,7 +1189,7 @@ test('D-265 W3 (c) a failed release is logged and changes no exit status: SIGTER
     try {
       const r = run(w, w.bucketEnv({STUB_FAIL_RM: '1', LKB_LEASE_TTL_S: '60', LKB_SHUTDOWN_BUDGET_S: '30', ...(label === 'SIGTERM' ? {STUB_NODE_MODE: 'hang'} : {STUB_NODE_SLEEP: '1'})}));
       assert.equal(r.status, want, `${label}: ${r.out}`);
-      assert.match(r.out, /lease release failed \(it will expire\)/, label);
+      assert.match(r.out, /lease release failed after \d+s \(it will expire\)/, label);
       assert.equal(existsSync(w.bucketFile('lease')), true, `${label}: the lease is still in the bucket`);
       assert.equal(rmLines(w, 'lease').length, 1, `${label}: one attempt, no retry loop`);
     } finally { w.cleanup(); }
@@ -1202,4 +1205,118 @@ test('D-265 W3 invariant: no state restore without the lease (a lease held elsew
     assert.equal(stateDownloads(w).length, 0, 'no restore');
     assert.equal(rmLines(w, 'lease').length, 0, 'and the other holder lease is not deleted');
   } finally { w.cleanup(); }
+});
+
+// ---- D-265 W3 review fixes, D-266 wiring ---------------------------------------------------------------------------------
+test('D-265 W3 (a3) a bucket call that IGNORES SIGTERM cannot eat the release reserve: its KILL grace is inside the window too', T, () => {
+  const w = world();
+  try {
+    const r = w.runWithTerm(w.bucketEnv({STUB_NODE_MODE: 'hang', STUB_HANG_MATCH: 'gs://testbucket/recorder/state.tar.gz', STUB_HANG_IGNORE_TERM: '1',
+      LKB_STOP_WAIT_S: '1', LKB_SHUTDOWN_BUDGET_S: '5', LKB_GCLOUD_TIMEOUT_S: '60', LKB_LEASE_TTL_S: '60'}), {timeout: 80000});
+    assert.equal(r.status, 143, r.out);
+    assert.equal(existsSync(w.bucketFile('lease')), false, `the lease is released although a call ignored TERM: ${r.out}`);
+    assert.equal(rmLines(w, 'lease').length, 1);
+    assert.match(r.out, /shutdown time budget used up/, 'the cut call is reported');
+  } finally { w.cleanup(); }
+});
+
+test('D-265 W3 leading zeros: LKB_STOP_WAIT_S, LKB_SHUTDOWN_BUDGET_S and LKB_LEASE_RELEASE_S of 08 and 010 are decimal, they do not abort the shutdown', T, () => {
+  for (const v of ['08', '010']) {
+    const w = world();
+    try {
+      const r = w.runWithTerm(w.bucketEnv({STUB_NODE_MODE: 'hang', LKB_LEASE_TTL_S: '60', LKB_STOP_WAIT_S: v, LKB_SHUTDOWN_BUDGET_S: v, LKB_LEASE_RELEASE_S: v}));
+      assert.equal(r.status, 143, `${v}: ${r.out}`);
+      assert.doesNotMatch(r.out, /too great|bad number|arithmetic|syntax error|not found/i, v);
+      assert.equal(existsSync(w.bucketFile('lease')), false, `${v}: the lease is released`);
+      assert.match(r.out, /lease released in \d+s/, v);
+    } finally { w.cleanup(); }
+  }
+});
+
+test('D-265 W3 the lease was renewed after the last read: the delete with the old generation is refused (412) and the second look deletes it with the new one', T, () => {
+  const w = world();
+  try {
+    const r = w.runWithTerm(w.bucketEnv({STUB_NODE_MODE: 'hang', STUB_RENEW_AFTER_UPLOAD: '1', LKB_LEASE_TTL_S: '60', LKB_SHUTDOWN_BUDGET_S: '30'}));
+    assert.equal(r.status, 143, r.out);
+    const rms = rmLines(w, 'lease').map((l) => /actual-gen=(\d+) match=(\d+)$/.exec(l));
+    assert.equal(rms.length, 2, `refused once, then deleted: ${rms.length}`);
+    assert.notEqual(rms[0][1], rms[0][2], 'the first delete used the stale generation');
+    assert.equal(rms[1][1], rms[1][2], 'the second used the current one');
+    assert.equal(existsSync(w.bucketFile('lease')), false, 'released');
+    assert.match(r.out, /lease released in \d+s/);
+  } finally { w.cleanup(); }
+});
+
+test('D-265 attendance markers: a tick ended by SIGTERM still prints its finished line', T, () => {
+  const w = world();
+  try {
+    const r = w.runWithTerm(w.bucketEnv({LKB_ATTENDANCE_ACCOUNT: 'bot@example.org', STUB_NODE_MODE: 'hang', LKB_LEASE_TTL_S: '60', LKB_SHUTDOWN_BUDGET_S: '30'}));
+    const marks = r.out.split(/\r?\n/).filter((l) => /^\[bot-state\] attendance tick (started|finished \(exit \d+\))$/.test(l));
+    assert.equal(marks.length, 2, marks.join(' | '));
+    assert.equal(marks[0], '[bot-state] attendance tick started');
+    assert.match(marks[1], /^\[bot-state\] attendance tick finished \(exit [1-9]\d*\)$/);
+  } finally { w.cleanup(); }
+});
+
+test('D-266 R2 wiring: with LKB_SEND_NOW_QUEUE=1 the standing tick runs before the queue worker each loop; a failing tick is logged and the worker still runs', T, () => {
+  const w = world();
+  try {
+    const r = w.runWithTerm(w.env({LKB_SEND_NOW_QUEUE: '1', LKB_ATTENDANCE_INTERVAL_S: '2', STUB_FAIL_TICKS: '1'}), {pre: '0.3', waitEnds: 4, timeout: 120000});
+    assert.ok([0, 143].includes(r.status), `exit ${r.status}: ${r.out}`);
+    const found = nodeCalls(w).filter((l) => !l.includes('setup.mjs'));
+    const seq = found.map((l) => l.includes('standing-tick.ts') ? 'S' : l.includes('queue-worker.ts') ? 'Q' : '?').join('');
+    assert.match(seq, /^SQSQ/, `tick, worker, tick, worker...: ${seq}`);
+    assert.doesNotMatch(seq, /SS|QQ|\?/, `strictly alternating, nothing else: ${seq}`);
+    assert.ok(found.includes('node --import tsx scripts/webinar/send-now/standing-tick.ts --once'), 'the exact command');
+    assert.match(r.out, /\[entrypoint\] standing tick failed \(exit 3\)/, 'the failing first tick is logged');
+    assert.equal((r.out.match(/standing tick failed/g) ?? []).length, 1, 'only the first tick failed');
+  } finally { w.cleanup(); }
+});
+
+test('D-266 R2 wiring: with LKB_SEND_NOW_QUEUE unset neither the standing tick nor the queue worker runs', T, () => {
+  const w = world();
+  try {
+    const r = w.runWithTerm(w.env({LKB_ATTENDANCE_ACCOUNT: 'bot@example.org', LKB_ATTENDANCE_INTERVAL_S: '2', STUB_NODE_MODE: 'hang'}));
+    assert.ok([0, 143].includes(r.status), `exit ${r.status}: ${r.out}`);
+    assert.ok(nodeCalls(w).some((l) => l.includes('--calendar-attendance-account')), 'the attendance tick ran');
+    assert.ok(!nodeCalls(w).some((l) => l.includes('standing-tick.ts') || l.includes('queue-worker.ts')));
+  } finally { w.cleanup(); }
+});
+
+test('D-266 R1 settings: LKB_ATTENDANCE_REGISTRATION=1 needs LKB_REGISTRATION_IDENTITY and, when a config path is named, an existing file; the flag unset changes nothing', T, () => {
+  const IDENT = '{"firstName":"Do-not-print","lastName":"Me","email":"secret@example.org"}';
+  const base = {LKB_ATTENDANCE_ACCOUNT: 'bot@example.org', LKB_ATTENDANCE_INTERVAL_S: '2', STUB_NODE_MODE: 'hang'};
+  const refused = [
+    ['identity missing', {LKB_ATTENDANCE_REGISTRATION: '1'}, /missing setting\(s\): LKB_REGISTRATION_IDENTITY/],
+    ['identity blank', {LKB_ATTENDANCE_REGISTRATION: '1', LKB_REGISTRATION_IDENTITY: '   '}, /missing setting\(s\): LKB_REGISTRATION_IDENTITY/],
+    ['config file missing', {LKB_ATTENDANCE_REGISTRATION: '1', LKB_REGISTRATION_IDENTITY: IDENT, LKB_WEBINAR_REGISTRATION_CONFIG: '/no/such/dir/secret-reg-config.json'}, /LKB_WEBINAR_REGISTRATION_CONFIG names a file that does not exist/],
+  ];
+  for (const [label, extra, want] of refused) {
+    const w = world();
+    try {
+      const r = w.run(w.env({...base, ...extra}));
+      assert.equal(r.status, 78, `${label}: ${r.out}`);
+      assert.match(r.out, want, label);
+      assert.ok(!r.out.includes('Do-not-print') && !r.out.includes('secret@example.org') && !r.out.includes('secret-reg-config'), `${label}: a value was printed`);
+      assert.equal(nodeCalls(w).length, 0, `${label}: nothing started`);
+    } finally { w.cleanup(); }
+  }
+  const started = [
+    ['flag unset, no identity', {}],
+    ['flag 0, no identity', {LKB_ATTENDANCE_REGISTRATION: '0'}],
+    ['flag set, identity, no config', {LKB_ATTENDANCE_REGISTRATION: '1', LKB_REGISTRATION_IDENTITY: IDENT}],
+    ['flag set, identity, inline JSON config', {LKB_ATTENDANCE_REGISTRATION: '1', LKB_REGISTRATION_IDENTITY: IDENT, LKB_WEBINAR_REGISTRATION_CONFIG: '{"python":"python3","profileDir":"/data/bot-profile"}'}],
+    ['flag set, identity, config file that exists', {LKB_ATTENDANCE_REGISTRATION: '1', LKB_REGISTRATION_IDENTITY: IDENT, WANT_FILE: '1'}],
+  ];
+  for (const [label, extra] of started) {
+    const w = world();
+    try {
+      const e = {...extra};
+      if (e.WANT_FILE) { delete e.WANT_FILE; writeFileSync(join(w.dir, 'reg-config.json'), '{}'); e.LKB_WEBINAR_REGISTRATION_CONFIG = w.posix('reg-config.json'); }
+      const r = w.runWithTerm(w.env({...base, ...e}));
+      assert.ok([0, 143].includes(r.status), `${label}: exit ${r.status}: ${r.out}`);
+      assert.doesNotMatch(r.out, /bot-settings/, label);
+      assert.ok(nodeCalls(w).some((l) => l.includes('--calendar-attendance-account')), `${label}: the attendance tick ran`);
+    } finally { w.cleanup(); }
+  }
 });

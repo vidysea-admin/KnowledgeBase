@@ -13,8 +13,8 @@
  *
  *   node --import tsx scripts/webinar/send-now/standing-tick.ts --once
  *
- * NOT CALLED YET: the bot loop (docker/meeting-bot/entrypoint.sh) does not run this; that wiring is a separate unit
- * after W3 lands, and it must run before the queue worker claims. The queue worker gives a standing job a 600 s admission
+ * CALLED BY the bot loop (docker/meeting-bot/entrypoint.sh, only with LKB_SEND_NOW_QUEUE=1): once per loop, before the queue
+ * worker claims; a non-zero exit is logged there and never stops the loop. The queue worker gives a standing job a 600 s admission
  * timeout (queue-worker.ts), so an empty or locked room ends the job and the summary mail says "not admitted".
  * The link is re-checked here with the hosted send-now rules (checkHostedLink) and again by the bot before it joins.
  * Env: MONGODB_URL, MONGODB_DB, LKB_SEND_NOW_TENANTS / LKB_TENANT_ID. Exit 0 (also when nothing was due), 1 config or

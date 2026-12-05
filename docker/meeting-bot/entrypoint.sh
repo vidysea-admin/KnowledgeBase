@@ -32,6 +32,10 @@
 #                           NOTE: with the queue on, the legacy `run-pipeline.mjs --run --watch` is NOT started (with or
 #                           without an attendance account); the loop is the only pipeline. On SIGTERM a running job is
 #                           written `failed` at once; its partial recording is not copied (same as an attendance tick).
+#   LKB_ATTENDANCE_REGISTRATION=1  run mode: attendance ticks may register for webinars (D-266 R1); the start then also needs
+#                           LKB_REGISTRATION_IDENTITY, and LKB_WEBINAR_REGISTRATION_CONFIG (when set as a path) must exist (exit 78)
+#   LKB_SEND_NOW_QUEUE=1 also runs scripts/webinar/send-now/standing-tick.ts --once before each queue step (D-266 R2); a failing
+#                           tick logs "[entrypoint] standing tick failed (exit N)" and never stops the loop or the worker.
 #   LKB_APP_DIR             working directory (default /app; tests only)
 # Objects: <prefix>/state.tar.gz (members <profile dir name>/ and <release dir name>/), <prefix>/lease,
 # <prefix>/state.prev.tar.gz (the archive before the latest snapshot), <prefix>/recordings/<path under the recordings dir>.
@@ -84,11 +88,13 @@ RECORD_DIR="${LKB_RECORD_DIR:-/app/raw/webinars}"; RECORD_DIR="${RECORD_DIR%/}"
 SNAPSHOT_S="${LKB_SNAPSHOT_INTERVAL_S:-300}"
 LEASE_TTL="${LKB_LEASE_TTL_S:-120}"
 LEASE_RENEW_S="${LKB_LEASE_RENEW_S:-30}"
-STOP_WAIT="${LKB_STOP_WAIT_S:-3}"; case "$STOP_WAIT" in ''|*[!0-9]*) STOP_WAIT=3 ;; esac
+# A leading zero would make $(( )) read the number as octal ("08" aborts the shutdown trap under set -u): strip it, keep one digit.
+dec() { printf '%s' "$1" | sed 's/^0*\([0-9]\)/\1/'; }
+STOP_WAIT="${LKB_STOP_WAIT_S:-3}"; case "$STOP_WAIT" in ''|*[!0-9]*) STOP_WAIT=3 ;; esac; STOP_WAIT=$(dec "$STOP_WAIT")
 GC_TIMEOUT="${LKB_GCLOUD_TIMEOUT_S:-120}"; case "$GC_TIMEOUT" in ''|*[!0-9]*|0) GC_TIMEOUT=120 ;; esac
-SHUT_BUDGET="${LKB_SHUTDOWN_BUDGET_S:-5}"; case "$SHUT_BUDGET" in ''|*[!0-9]*) SHUT_BUDGET=5 ;; esac
+SHUT_BUDGET="${LKB_SHUTDOWN_BUDGET_S:-5}"; case "$SHUT_BUDGET" in ''|*[!0-9]*) SHUT_BUDGET=5 ;; esac; SHUT_BUDGET=$(dec "$SHUT_BUDGET")
 RELEASE_RESERVE="${LKB_LEASE_RELEASE_S:-}"
-case "$RELEASE_RESERVE" in ''|*[!0-9]*) RELEASE_RESERVE=$(( SHUT_BUDGET / 2 )); [ "$RELEASE_RESERVE" -le 3 ] || RELEASE_RESERVE=3 ;; esac
+case "$RELEASE_RESERVE" in ''|*[!0-9]*) RELEASE_RESERVE=$(( SHUT_BUDGET / 2 )); [ "$RELEASE_RESERVE" -le 3 ] || RELEASE_RESERVE=3 ;; *) RELEASE_RESERVE=$(dec "$RELEASE_RESERVE") ;; esac
 [ "$RELEASE_RESERVE" -le "$SHUT_BUDGET" ] || RELEASE_RESERVE="$SHUT_BUDGET"
 PROOF_TIMEOUT="${LKB_PROOF_TIMEOUT_S:-300}"; case "$PROOF_TIMEOUT" in ''|*[!0-9]*|0) PROOF_TIMEOUT=300 ;; esac
 PROOF_MARKER="$RELEASE_DIR/live-proof.json"; PROOF_SIDECAR="$RELEASE_DIR/live-proof.sha256"; PROOF_ROOT="$(pwd -P)"
@@ -173,6 +179,18 @@ if [ "$NEEDS_INDEX" = 1 ]; then
     bad_setting "MONGO_WORK_DB names a protected database; production needs LKB_INDEX_PRODUCTION=1 with MONGODB_DB and MONGO_WORK_DB both lkb_prod"
   fi
 fi
+# D-266 R1: attendance registration needs the bot identity and, when a config is named, a usable one. Names only, never values.
+# LKB_WEBINAR_REGISTRATION_CONFIG is inline JSON for the bot (browser-joiner.ts registrationConfig); a value that does not start
+# with { is a file path and must exist.
+if [ "$MODE" = "run" ] && [ "${LKB_ATTENDANCE_REGISTRATION:-}" = 1 ]; then
+  need_setting LKB_REGISTRATION_IDENTITY
+  rc_val=$(trimmed LKB_WEBINAR_REGISTRATION_CONFIG)
+  case "$rc_val" in
+    '') ;;
+    '{'*) ;;
+    *) [ -f "$rc_val" ] || bad_setting "LKB_WEBINAR_REGISTRATION_CONFIG names a file that does not exist" ;;
+  esac
+fi
 if [ "${LKB_INDEX_PRODUCTION:-}" = 1 ] && { [ "$MODE" = "run" ] || [ "$MODE" = "record-once" ]; }; then
   if [ "$(trimmed MONGODB_DB)" != lkb_prod ] || [ "$(trimmed MONGO_WORK_DB)" != lkb_prod ]; then
     bad_setting "LKB_INDEX_PRODUCTION=1 needs MONGODB_DB and MONGO_WORK_DB both lkb_prod"
@@ -188,7 +206,7 @@ fi
 STAGE=""; CHILD=""; CHILD_PG=""; WATCH_PID=""; RENEW_PID=""; SNAP_PID=""; NAP_PID=""; SHUT_DEADLINE=0
 PHASE=pre; STOPPING=0; SIGS=0; CHILD_RC=0; HAVE_LEASE=0; HOLDER=""
 LEASE_GEN=""; LEASE_HOLDER=""; LEASE_EXPIRES=0
-LEASE_OURS_GEN=""   # generation of the lease object when it last read as ours (set by lease_held, cleared when the helpers stop)
+LEASE_OURS_GEN=""   # generation of the lease object when it last read as ours (set by lease_held; every lease_held call resets it first)
 GC_RESERVE=0        # seconds of the shutdown window that ordinary bucket calls must leave free for the lease release
 LT=main   # LT names the scratch files of the process that calls the lease helpers (main, renew, snap)
 STATE_URL="gs://$BUCKET/$PREFIX/state.tar.gz"; STATE_PREV_URL="gs://$BUCKET/$PREFIX/state.prev.tar.gz"; LEASE_URL="gs://$BUCKET/$PREFIX/lease"
@@ -206,13 +224,17 @@ is_absent() {  # $1 stderr file of a failed gcloud call: was the object simply m
 # call cannot use up the shutdown. The call runs in the background so a trapped signal never leaves it orphaned, and its
 # pid is kept in a file so stop_helpers can end a call that a helper is stuck in.
 gc() {
-  t="$GC_TIMEOUT"; cut=0
+  t="$GC_TIMEOUT"; cut=0; kg=2
   if [ "$SHUT_DEADLINE" -gt 0 ]; then
     left=$(( SHUT_DEADLINE - $(date +%s) - GC_RESERVE ))
     if [ "$left" -le 0 ]; then echo "skipped" >>"$STAGE/skipped"; return 124; fi
-    if [ "$left" -lt "$t" ]; then t="$left"; cut=1; fi
+    # TERM at t, KILL kg seconds later (a call that ignores TERM): both must fit in `left`, or the call eats the lease release reserve
+    if [ "$left" -lt $(( t + kg )) ]; then
+      kg=1; t=$(( left - kg )); cut=1
+      if [ "$t" -lt 1 ]; then echo "skipped" >>"$STAGE/skipped"; return 124; fi
+    fi
   fi
-  timeout -k 2 "$t" gcloud "$@" &
+  timeout -k "$kg" "$t" gcloud "$@" &
   gcp=$!
   echo "$gcp" >"$STAGE/gc-$LT.pid"
   grc=0
@@ -295,26 +317,27 @@ lease_held() {  # snapshots and uploads only while this is true; on success reme
   LEASE_OURS_GEN="$LEASE_GEN"
   return 0
 }
-lease_release() {  # deletes the lease only if this instance still holds it (D-265 W3)
+lease_release() {  # deletes the lease only if this instance still holds it (D-265 W3); logs how long it took
   if [ "$HAVE_LEASE" != 1 ]; then return 0; fi
   HAVE_LEASE=0
   GC_RESERVE=0   # the release may use the window the other bucket calls left free
+  rel_t0=$(date +%s)
   # Fast path: the helpers are stopped and the last lease_held saw the lease as ours at LEASE_OURS_GEN, so one delete with that
-  # generation as precondition is enough, and it can never remove a lease that has been written by anyone since.
+  # generation as precondition is enough, and it can never remove a lease that has been written by anyone since. If the
+  # lease changed after that read (a renewal), the delete is refused (412) and the slow path below looks again.
   if [ -n "$LEASE_OURS_GEN" ]; then
     og="$LEASE_OURS_GEN"; LEASE_OURS_GEN=""
-    if gc storage rm "$LEASE_URL" "--if-generation-match=$og" >"$STAGE/l-$LT.out" 2>&1; then log "lease released"; return 0; fi
+    if gc storage rm "$LEASE_URL" "--if-generation-match=$og" >"$STAGE/l-$LT.out" 2>&1; then log "lease released in $(( $(date +%s) - rel_t0 ))s"; return 0; fi
     if is_absent "$STAGE/l-$LT.out"; then log "lease already gone"; return 0; fi
-    if ! grep -Eqi '412|precondition' "$STAGE/l-$LT.out"; then log "lease release failed (it will expire)"; return 0; fi
-    # the lease changed since it was read: look again (it may be someone else's now)
+    if ! grep -Eqi '412|precondition' "$STAGE/l-$LT.out"; then log "lease release failed after $(( $(date +%s) - rel_t0 ))s (it will expire)"; return 0; fi
   fi
   rc=0; lease_read || rc=$?
   if [ "$rc" -eq 0 ] && [ "$LEASE_HOLDER" = "$HOLDER" ]; then
-    if gc storage rm "$LEASE_URL" "--if-generation-match=$LEASE_GEN" >"$STAGE/l-$LT.out" 2>&1; then log "lease released"; else log "lease release failed (it will expire)"; fi
+    if gc storage rm "$LEASE_URL" "--if-generation-match=$LEASE_GEN" >"$STAGE/l-$LT.out" 2>&1; then log "lease released in $(( $(date +%s) - rel_t0 ))s"; else log "lease release failed after $(( $(date +%s) - rel_t0 ))s (it will expire)"; fi
   elif [ "$rc" -eq 0 ]; then
     log "lease no longer ours; left in place"
   else
-    log "lease could not be read; left in place (it will expire)"
+    log "lease could not be read after $(( $(date +%s) - rel_t0 ))s; left in place (it will expire)"
   fi
   return 0
 }
@@ -760,7 +783,6 @@ stop_helpers() {  # an upload already under way may finish, for at most STOP_WAI
     wait "$p" 2>/dev/null || true
   done
   RENEW_PID=""; SNAP_PID=""
-  LEASE_OURS_GEN=""   # the renewer may have rewritten the lease since the last read
   stop_watchdog
   return 0
 }
@@ -899,9 +921,19 @@ while [ "$STOPPING" = 0 ]; do
     start_child node scripts/webinar/run-pipeline.mjs --run --calendar-attendance-account "$ATTENDANCE_ACCOUNT"
     wait_child
     last_rc="$CHILD_RC"
-    if [ "$last_rc" -ne 0 ]; then echo "[bot-attendance] tick failed (exit $last_rc); the loop continues" >&2; else log "attendance tick finished (exit 0)"; fi
+    log "attendance tick finished (exit $last_rc)"   # always printed, so every "started" has its pair (scripts/deploy/bot-pool-update.sh)
+    if [ "$last_rc" -ne 0 ]; then echo "[bot-attendance] tick failed (exit $last_rc); the loop continues" >&2; fi
     if [ "$STOPPING" = 1 ]; then break; fi
     copy_recordings || true
+  fi
+  # D-266 R2: standing meetings become capture jobs BEFORE the worker looks for one. A failing tick is logged and never stops the
+  # loop or the worker.
+  if [ -n "$SEND_NOW_QUEUE" ] && [ "$STOPPING" = 0 ]; then
+    start_child node --import tsx scripts/webinar/send-now/standing-tick.ts --once
+    wait_child
+    standing_rc="$CHILD_RC"
+    if [ "$STOPPING" = 1 ]; then break; fi
+    if [ "$standing_rc" -ne 0 ]; then echo "[entrypoint] standing tick failed (exit $standing_rc)" >&2; fi
   fi
   rest=$(( ATTENDANCE_S - ( $(date +%s) - tick_start ) ))
   if [ -n "$SEND_NOW_QUEUE" ] && [ "$STOPPING" = 0 ]; then
