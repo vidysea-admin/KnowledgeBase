@@ -96,7 +96,7 @@ export async function runStandingTick(o: StandingTickOptions): Promise<{ created
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 type QueueDb = ConstructorParameters<typeof CaptureJobQueue>[0];
-type MongoClientCtor = new (url: string) => { connect(): Promise<{ db(name: string): QueueDb; close(): Promise<void> }> };
+type MongoClientCtor = new (url: string, options?: Record<string, number>) => { connect(): Promise<{ db(name: string): QueueDb; close(): Promise<void> }> };
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   (async () => {
     parseTickArgs(process.argv.slice(2));
@@ -104,7 +104,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (!url) throw new Error("MONGODB_URL is required");
     const resolved = createRequire(path.join(root, "apps", "api", "package.json")).resolve("mongodb");
     const { MongoClient } = await import(pathToFileURL(resolved).href) as { MongoClient: MongoClientCtor };
-    const client = await new MongoClient(url).connect();
+    // Bounded: a stalled server must not hold the bot loop (the entrypoint also wraps this process in a timeout). timeoutMS is the
+    // driver's per-operation limit (it sets maxTimeMS on every command).
+    const client = await new MongoClient(url, { serverSelectionTimeoutMS: 15_000, connectTimeoutMS: 15_000, socketTimeoutMS: 60_000, timeoutMS: 60_000 }).connect();
     try {
       const db = client.db(requireDatabaseName(process.env));
       const result = await runStandingTick({ queue: new CaptureJobQueue(db), store: new StandingMeetingStore(db), tenants: servedTenants(process.env) });

@@ -21,9 +21,10 @@
 #   LKB_STOP_WAIT_S         whole seconds the pipeline (and each helper) gets to exit after SIGTERM, then SIGKILL (default 3)
 #   LKB_GCLOUD_TIMEOUT_S    bound on every single bucket call (default 120)
 #   LKB_SHUTDOWN_BUDGET_S   after SIGTERM, all bucket calls together must end within LKB_STOP_WAIT_S plus this (default 5)
-#   LKB_LEASE_RELEASE_S     the last seconds of that shutdown window are kept for deleting the lease (D-265 W3), so a slow final
-#                           snapshot cannot starve the release and make a redeployed instance exit 75 until the lease expires
-#                           (default half of LKB_SHUTDOWN_BUDGET_S, at most 3; never more than the budget)
+#   LKB_LEASE_RELEASE_S     seconds ADDED after that window for deleting the lease (D-265 W3, default 1): the final snapshot keeps the
+#                           whole STOP_WAIT+BUDGET window, and the release still has time if the snapshot used it all; defaults
+#                           give 3+5+1 = 9 s after SIGTERM. A value of 7+ digits is ignored (also for STOP_WAIT, BUDGET).
+#   LKB_STANDING_TICK_TIMEOUT_S  bound on one standing tick (default 120, SIGKILL 5 s later); a timeout is logged, the loop goes on
 #   LKB_ATTENDANCE_ACCOUNT  attendance account (run mode)             LKB_ATTENDANCE_INTERVAL_S (default 300, POLL_MS)
 #   LKB_SEND_NOW_QUEUE=1    run mode: between attendance ticks (or alone), take ONE hosted "send bot now" job from
 #                           capture_jobs (scripts/webinar/send-now/queue-worker.ts; needs MONGODB_URL, MONGODB_DB), wait for one
@@ -90,12 +91,13 @@ LEASE_TTL="${LKB_LEASE_TTL_S:-120}"
 LEASE_RENEW_S="${LKB_LEASE_RENEW_S:-30}"
 # A leading zero would make $(( )) read the number as octal ("08" aborts the shutdown trap under set -u): strip it, keep one digit.
 dec() { printf '%s' "$1" | sed 's/^0*\([0-9]\)/\1/'; }
-STOP_WAIT="${LKB_STOP_WAIT_S:-3}"; case "$STOP_WAIT" in ''|*[!0-9]*) STOP_WAIT=3 ;; esac; STOP_WAIT=$(dec "$STOP_WAIT")
+# A value of 7 or more digits would wrap the arithmetic (9223372036854775807) and switch the shutdown deadline off: default instead.
+STOP_WAIT="${LKB_STOP_WAIT_S:-3}"; case "$STOP_WAIT" in ''|*[!0-9]*|???????*) STOP_WAIT=3 ;; esac; STOP_WAIT=$(dec "$STOP_WAIT")
 GC_TIMEOUT="${LKB_GCLOUD_TIMEOUT_S:-120}"; case "$GC_TIMEOUT" in ''|*[!0-9]*|0) GC_TIMEOUT=120 ;; esac
-SHUT_BUDGET="${LKB_SHUTDOWN_BUDGET_S:-5}"; case "$SHUT_BUDGET" in ''|*[!0-9]*) SHUT_BUDGET=5 ;; esac; SHUT_BUDGET=$(dec "$SHUT_BUDGET")
+SHUT_BUDGET="${LKB_SHUTDOWN_BUDGET_S:-5}"; case "$SHUT_BUDGET" in ''|*[!0-9]*|???????*) SHUT_BUDGET=5 ;; esac; SHUT_BUDGET=$(dec "$SHUT_BUDGET")
 RELEASE_RESERVE="${LKB_LEASE_RELEASE_S:-}"
-case "$RELEASE_RESERVE" in ''|*[!0-9]*) RELEASE_RESERVE=$(( SHUT_BUDGET / 2 )); [ "$RELEASE_RESERVE" -le 3 ] || RELEASE_RESERVE=3 ;; *) RELEASE_RESERVE=$(dec "$RELEASE_RESERVE") ;; esac
-[ "$RELEASE_RESERVE" -le "$SHUT_BUDGET" ] || RELEASE_RESERVE="$SHUT_BUDGET"
+case "$RELEASE_RESERVE" in ''|*[!0-9]*|???????*) RELEASE_RESERVE=1 ;; *) RELEASE_RESERVE=$(dec "$RELEASE_RESERVE") ;; esac
+STANDING_TIMEOUT="${LKB_STANDING_TICK_TIMEOUT_S:-120}"; case "$STANDING_TIMEOUT" in ''|*[!0-9]*|???????*) STANDING_TIMEOUT=120 ;; esac; STANDING_TIMEOUT=$(dec "$STANDING_TIMEOUT"); [ "$STANDING_TIMEOUT" -gt 0 ] || STANDING_TIMEOUT=120
 PROOF_TIMEOUT="${LKB_PROOF_TIMEOUT_S:-300}"; case "$PROOF_TIMEOUT" in ''|*[!0-9]*|0) PROOF_TIMEOUT=300 ;; esac
 PROOF_MARKER="$RELEASE_DIR/live-proof.json"; PROOF_SIDECAR="$RELEASE_DIR/live-proof.sha256"; PROOF_ROOT="$(pwd -P)"
 ATTENDANCE_ACCOUNT=""; [ "$MODE" = "run" ] && ATTENDANCE_ACCOUNT="${LKB_ATTENDANCE_ACCOUNT:-}"
@@ -231,7 +233,10 @@ gc() {
     # TERM at t, KILL kg seconds later (a call that ignores TERM): both must fit in `left`, or the call eats the lease release reserve
     if [ "$left" -lt $(( t + kg )) ]; then
       kg=1; t=$(( left - kg )); cut=1
-      if [ "$t" -lt 1 ]; then echo "skipped" >>"$STAGE/skipped"; return 124; fi
+      if [ "$t" -lt 1 ]; then
+        # the lease release (GC_RESERVE 0) may overshoot by the kill grace rather than not run at all
+        if [ "$GC_RESERVE" = 0 ] && [ "$left" -ge 1 ]; then t=1; else echo "skipped" >>"$STAGE/skipped"; return 124; fi
+      fi
     fi
   fi
   timeout -k "$kg" "$t" gcloud "$@" &
@@ -680,7 +685,9 @@ on_term() {
   if [ "$STOPPING" = 1 ]; then return 0; fi   # a second SIGTERM changes nothing (no second final snapshot)
   STOPPING=1
   SHUT_DEADLINE=$(( $(date +%s) + STOP_WAIT + SHUT_BUDGET ))   # every bucket call from here on ends by this time
-  GC_RESERVE="$RELEASE_RESERVE"   # ... except the lease release, which also gets the last RELEASE_RESERVE seconds (D-265 W3)
+  # D-265 W3: the lease release gets RELEASE_RESERVE seconds ON TOP of that window: the other bucket calls (final snapshot) keep
+  # exactly the window they always had (they end RELEASE_RESERVE before the extended deadline), the release uses the extra.
+  SHUT_DEADLINE=$(( SHUT_DEADLINE + RELEASE_RESERVE )); GC_RESERVE="$RELEASE_RESERVE"
   if [ "$PHASE" = pre ]; then exit 143; fi
   if [ -n "$NAP_PID" ]; then kill "$NAP_PID" 2>/dev/null || true; fi
   if [ -n "$CHILD" ]; then signal_child TERM; start_watchdog; fi
@@ -929,11 +936,13 @@ while [ "$STOPPING" = 0 ]; do
   # D-266 R2: standing meetings become capture jobs BEFORE the worker looks for one. A failing tick is logged and never stops the
   # loop or the worker.
   if [ -n "$SEND_NOW_QUEUE" ] && [ "$STOPPING" = 0 ]; then
-    start_child node --import tsx scripts/webinar/send-now/standing-tick.ts --once
+    # Bounded: a stalled database call must not hold the worker and the next attendance tick until SIGTERM.
+    start_child timeout -k 5 "$STANDING_TIMEOUT" node --import tsx scripts/webinar/send-now/standing-tick.ts --once
     wait_child
     standing_rc="$CHILD_RC"
     if [ "$STOPPING" = 1 ]; then break; fi
-    if [ "$standing_rc" -ne 0 ]; then echo "[entrypoint] standing tick failed (exit $standing_rc)" >&2; fi
+    if [ "$standing_rc" -eq 124 ] || [ "$standing_rc" -eq 137 ]; then echo "[entrypoint] standing tick timed out (${STANDING_TIMEOUT}s)" >&2
+    elif [ "$standing_rc" -ne 0 ]; then echo "[entrypoint] standing tick failed (exit $standing_rc)" >&2; fi
   fi
   rest=$(( ATTENDANCE_S - ( $(date +%s) - tick_start ) ))
   if [ -n "$SEND_NOW_QUEUE" ] && [ "$STOPPING" = 0 ]; then

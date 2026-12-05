@@ -117,6 +117,7 @@ else
 expires=%s
 " "$(( $(date +%s) + 3600 ))" > "$STUB_BUCKET_DIR/testbucket/recorder/lease"; echo 99999 > "$STUB_BUCKET_DIR/testbucket/recorder/lease.gen"; fi; if [ -n "\${STUB_HANG_ON_TERM:-}" ]; then : > "$S/hang-gcloud"; fi; [ -n "$SP" ] && kill "$SP" 2>/dev/null; rmdir "$S/running" 2>/dev/null; exit 143' TERM
 fi
+if [ -n "\${STUB_STANDING_HANG:-}" ]; then case "$*" in *standing-tick.ts*) sleep 30 & SP=$!; wait "$SP" ;; esac; fi
 : > "$S/ready"
 if [ -n "\${STUB_GRANDCHILD:-}" ]; then   # a process the pipeline starts (as Chrome is started) that ignores SIGTERM
   sh -c 'trap "" TERM; while :; do sleep 1; done' &
@@ -882,7 +883,7 @@ test('B4-C4 repair: the generation is remembered across uploads (each match is t
   const w = world();
   try {
     w.seed('state.tar.gz', stateTar(), 5);
-    const r = w.run(w.bucketEnv({LKB_SNAPSHOT_INTERVAL_S: '1', STUB_NODE_SLEEP: '6', LKB_LEASE_TTL_S: '60'}));
+    const r = w.run(w.bucketEnv({LKB_SNAPSHOT_INTERVAL_S: '1', STUB_NODE_SLEEP: '14', LKB_LEASE_TTL_S: '60'}));
     assert.equal(r.status, 0, r.out);
     const up = stateUploads(w).map(lastMatch);
     const gens = readdirSync(join(w.dir, 'bucket', BUCKET, PFX)).filter((n) => n.startsWith('state.tar.gz.hist-')).map((n) => Number(n.split('-')[1])).sort((a, b) => a - b);
@@ -1156,7 +1157,7 @@ test('D-265 W3 (a2) a slow final snapshot cannot use up the budget the release n
   const w = world();
   try {
     const r = w.runWithTerm(w.bucketEnv({STUB_NODE_MODE: 'hang', STUB_HANG_MATCH: 'gs://testbucket/recorder/state.tar.gz', LKB_STOP_WAIT_S: '1',
-      LKB_SHUTDOWN_BUDGET_S: '6', LKB_GCLOUD_TIMEOUT_S: '60', LKB_LEASE_TTL_S: '60'}), {timeout: 80000});
+      LKB_SHUTDOWN_BUDGET_S: '6', LKB_LEASE_RELEASE_S: '2', LKB_GCLOUD_TIMEOUT_S: '60', LKB_LEASE_TTL_S: '60'}), {timeout: 80000});
     assert.equal(r.status, 143, r.out);
     assert.ok(r.ms < 12000, `the shutdown ended in ${r.ms} ms`);
     assert.equal(existsSync(w.bucketFile('lease')), false, `the lease is released although the snapshot hung: ${r.out}`);
@@ -1212,7 +1213,7 @@ test('D-265 W3 (a3) a bucket call that IGNORES SIGTERM cannot eat the release re
   const w = world();
   try {
     const r = w.runWithTerm(w.bucketEnv({STUB_NODE_MODE: 'hang', STUB_HANG_MATCH: 'gs://testbucket/recorder/state.tar.gz', STUB_HANG_IGNORE_TERM: '1',
-      LKB_STOP_WAIT_S: '1', LKB_SHUTDOWN_BUDGET_S: '5', LKB_GCLOUD_TIMEOUT_S: '60', LKB_LEASE_TTL_S: '60'}), {timeout: 80000});
+      LKB_STOP_WAIT_S: '1', LKB_SHUTDOWN_BUDGET_S: '5', LKB_LEASE_RELEASE_S: '2', LKB_GCLOUD_TIMEOUT_S: '60', LKB_LEASE_TTL_S: '60'}), {timeout: 80000});
     assert.equal(r.status, 143, r.out);
     assert.equal(existsSync(w.bucketFile('lease')), false, `the lease is released although a call ignored TERM: ${r.out}`);
     assert.equal(rmLines(w, 'lease').length, 1);
@@ -1319,4 +1320,39 @@ test('D-266 R1 settings: LKB_ATTENDANCE_REGISTRATION=1 needs LKB_REGISTRATION_ID
       assert.ok(nodeCalls(w).some((l) => l.includes('--calendar-attendance-account')), `${label}: the attendance tick ran`);
     } finally { w.cleanup(); }
   }
+});
+
+// ---- D-265 W3 fix cycle 2 ---------------------------------------------------------------------------------------------------
+test('D-266 R2 wiring: a standing tick that hangs is ended after LKB_STANDING_TICK_TIMEOUT_S, logged, and the queue worker still runs', T, () => {
+  const w = world();
+  try {
+    const r = w.runWithTerm(w.env({LKB_SEND_NOW_QUEUE: '1', LKB_ATTENDANCE_INTERVAL_S: '2', STUB_STANDING_HANG: '1', LKB_STANDING_TICK_TIMEOUT_S: '02'}), {pre: '6', timeout: 120000});
+    assert.ok([0, 143].includes(r.status), `exit ${r.status}: ${r.out}`);
+    assert.match(r.out, /\[entrypoint\] standing tick timed out \(2s\)/);
+    const seq = nodeCalls(w).filter((l) => !l.includes('setup.mjs')).map((l) => l.includes('standing-tick.ts') ? 'S' : l.includes('queue-worker.ts') ? 'Q' : '?').join('');
+    assert.match(seq, /^SQ/, `the worker ran after the hung tick: ${seq}`);
+  } finally { w.cleanup(); }
+});
+
+test('D-266 R2 wiring: with an attendance account and the queue on, each loop is attendance tick, then standing tick, then queue worker', T, () => {
+  const w = world();
+  try {
+    const r = w.runWithTerm(w.env({LKB_SEND_NOW_QUEUE: '1', LKB_ATTENDANCE_ACCOUNT: 'bot@example.org', LKB_ATTENDANCE_INTERVAL_S: '2'}), {pre: '0.3', waitEnds: 7, timeout: 120000});
+    assert.ok([0, 143].includes(r.status), `exit ${r.status}: ${r.out}`);
+    const seq = nodeCalls(w).filter((l) => !l.includes('setup.mjs')).map((l) => l.includes('--calendar-attendance-account') ? 'T' : l.includes('standing-tick.ts') ? 'S' : l.includes('queue-worker.ts') ? 'Q' : '?').join('');
+    assert.ok(seq.length >= 7, seq);
+    assert.match(seq, /^(TSQ)+(T|TS)?$/, `attendance, standing, queue, every loop: ${seq}`);
+  } finally { w.cleanup(); }
+});
+
+test('D-265 W3 knob length guard: a value of 7+ digits (9223372036854775807) is ignored, so the shutdown deadline stays on (STOP_WAIT falls back to 3 s)', T, () => {
+  const w = world();
+  try {
+    const big = '9223372036854775807';
+    const r = w.runWithTerm(w.bucketEnv({STUB_NODE_MODE: 'ignore-term', LKB_LEASE_TTL_S: '60', LKB_STOP_WAIT_S: big, LKB_SHUTDOWN_BUDGET_S: big, LKB_LEASE_RELEASE_S: big}));
+    assert.ok(r.status !== 0, `${r.status}: ${r.out}`);
+    assert.match(r.out, /ignored SIGTERM for 3s/, 'STOP_WAIT defaulted');
+    assert.ok(r.ms < 15000, `the shutdown ended in ${r.ms} ms`);
+    assert.equal(existsSync(w.bucketFile('lease')), false, 'and the lease is released');
+  } finally { w.cleanup(); }
 });
