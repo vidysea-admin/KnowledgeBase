@@ -159,11 +159,11 @@ def stopped(result, sb, reason, clicks=0):
 
 @pytest.mark.parametrize("text", ["Registration cost: $49", "Ticket: USD 25", "This is a paid event.", "Fee: €20",
                                   "Rs. 500 registration", "Amount due: 30", "Price: 10", "Buy tickets", "Purchase a seat",
-                                  "£15 per person", "₹999 only", "INR 250", "EUR 5", "GBP 7",
-                                  # Chosen: fail closed. "no fee" still names a fee, so the page stops for a human.
-                                  "Free webinar, no fee"])
+                                  "£15 per person", "₹999 only", "INR 250", "EUR 5", "GBP 7"])
 def test_payment_wording_stops_before_any_click(text):
-    stopped(*attempt(page(f"<p>{text}</p>")), "payment")
+    # D-271: amounts and payment phrases stop anywhere on the page, so these sit OUTSIDE the registration form.
+    # ("Free webinar, no fee" moved to test_d271_bare_fee_words_outside_the_form_register: it now registers.)
+    stopped(*attempt(outside(text)), "payment")
 
 
 def test_a_free_webinar_page_registers():
@@ -247,29 +247,61 @@ def test_no_captcha_solving_code_exists():
 # ---- D-268 R1 fix cycle 2 (local fixture pages only; never a real site) ----
 PAY_PHRASES = [
     # review r1c
-    "Cost: 50 dollars", "USD500", "CAD 20", "Tuition: 5000 rupees", "Pay 20 euros", "pr​ice 10 dollars", "Fees apply",
-    "Donation required: please contribute", "This session is chargeable", "Registration costs fifty dollars", "Admission: A$ 50",
-    "Please pay via UPI to 98xx", "Early bird 20 bucks", "CHF 100", "Free for members, others pay", "Payable at the venue", "Fee: 30",
+    "Cost: 50 dollars", "USD500", "CAD 20", "Tuition: 5000 rupees", "Pay 20 euros", "pr​ice 10 dollars",
+    "Registration costs fifty dollars", "Admission: A$ 50",
+    "Please pay via UPI to 98xx", "Early bird 20 bucks", "CHF 100", "Fee: 30",
     # review r1d
     "usd99", "USD99.00", "INR500", "INR 500", "Rs500 per seat", "rs.500", "100usd", "99 dollars", "five hundred rupees", "US$5",
     "20 euro", "rupees 500", "cost: 49", "Pay with PayPal", "Rp 5000", "AUD 10", "registration ($10)", "¥1000",
     "Contribution: 25", "Charged at checkout", "Payment on arrival", "500 yen",
     # NFKC: full-width letters and digits, a soft hyphen inside a word
     "ＵＳＤ９９", "tu­ition 100",
-    # chosen: fail closed, as with "no fee"
-    "no cost to attend",
 ]
+# D-271: bare fee words (no amount, no payment phrase) stop only inside the registration form.
+FORM_ONLY_PHRASES = ["Fees apply", "Donation required: please contribute", "This session is chargeable", "Free for members, others pay",
+                     "Payable at the venue", "no cost to attend", "Free webinar, no fee"]
+
+
+def outside(text):
+    return page().replace("</form>", f"</form><p>{text}</p>")
 
 
 @pytest.mark.parametrize("text", PAY_PHRASES)
 def test_cycle2_payment_wording_in_any_form_stops_before_any_click(text):
-    stopped(*attempt(page(f"<p>{text}</p>")), "payment")
+    # D-271: every review phrase with an amount or a payment phrase stops even OUTSIDE the registration form.
+    stopped(*attempt(outside(text)), "payment")
 
 
 @pytest.mark.parametrize("extra", ['<img alt="Registration fee $50" src="x.png">', '<span aria-label="Price: fifty dollars"></span>',
                                    '<span title="USD 20 per seat">i</span>'])
 def test_cycle2_payment_wording_in_alt_aria_label_or_title_stops(extra):
+    stopped(*attempt(page().replace("</form>", "</form>" + extra)), "payment")
+
+
+@pytest.mark.parametrize("text", FORM_ONLY_PHRASES)
+def test_d271_bare_fee_words_inside_the_form_stop(text):
+    stopped(*attempt(page(f"<p>{text}</p>")), "payment")
+
+
+@pytest.mark.parametrize("extra", ['<label for="tt">Ticket type</label><input id="tt" name="ticket_type">',
+                                   '<span title="Tuition details">i</span>', '<img alt="Donation" src="d.png">'])
+def test_d271_fee_words_in_form_labels_and_attributes_stop(extra):
     stopped(*attempt(page(extra)), "payment")
+
+
+@pytest.mark.parametrize("html", [
+    page().replace("</form>", "</form><p>Learn about tuition fees and scholarships at top colleges</p>"),
+    page().replace('<main id="page">', '<header><h2>Cost of studying abroad explained</h2></header><main id="page">'),
+    page().replace("</form>", '</form><img alt="Tuition and fees guide" src="g.png">'),
+] + [outside(text) for text in FORM_ONLY_PHRASES])
+def test_d271_bare_fee_words_outside_the_form_register(html):
+    result, sb = attempt(html)
+    assert result["status"] == "submitted" and sb.last["clicks"] == 1, result
+
+
+def test_d271_an_amount_in_the_description_still_stops_by_design():
+    stopped(*attempt(outside("Tuition: $50,000 per year")), "payment")
+    stopped(*attempt(outside("Typical fees are around 20 lakh for two years")), "payment")
 
 
 def test_cycle2_payment_wording_appearing_after_fill_stops_before_the_click():

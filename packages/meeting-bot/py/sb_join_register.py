@@ -210,11 +210,25 @@ const bframe = el => /recaptcha\/(?:api2|enterprise)\/bframe/.test(low(el.src));
 const challenge = () => [...document.querySelectorAll('iframe')].some(el => CAPTCHA.test(low(el.src)) && !badge(el) && (bframe(el) ? seen(el) : sized(el))) ||
   [...document.querySelectorAll('.g-recaptcha,.h-captcha,.cf-turnstile,[data-sitekey]')].some(el => !badge(el) && el.getAttribute('data-size') !== 'invisible' && sized(el)) ||
   /captcha (?:check |verification |validation )?(?:failed|error|invalid|expired)|(?:failed|invalid|incorrect) captcha|please (?:complete|solve|verify) the (?:captcha|security check|challenge)|verify (?:that )?you(?:'re| are) (?:a )?human|are you a robot|unusual traffic/.test(text());
-// D-268 cycle 2: fail-closed money wording. Text is NFKC-normalised with zero-width characters removed (low), and covers
-// visible text plus alt, aria-label and title; currency codes count glued to digits on either side.
-const PAY = /(?:credit|debit) card|card number|pay now|proceed to pay|checkout|ticket price|registration fee|paid event|amount due|buy tickets?|purchase|\b(?:prices?|priced|pricing|fees?|costs?|costing|charge|charged|charges|chargeable|payable|payments?|paypal|pay|paid|tuition|donations?|donate|contribut\w*|upi|tickets?)\b|\b(?:dollars?|euros?|rupees?|yen|bucks)\b|[$€£₹¥₩₱฿]\s?\d|(?:^|[^a-z])(?:usd|inr|eur|gbp|cad|aud|nzd|chf|jpy|cny|sgd|hkd|aed|zar|myr|idr|rs|rp)\.?\s?\d|\d\s?(?:[$€£₹¥]|(?:usd|inr|eur|gbp|cad|aud|nzd|chf|jpy|cny|sgd|hkd|aed|zar|myr|idr|rs|rp)(?![a-z]))/;
-const payText = () => text() + ' ' + [...document.querySelectorAll('[alt],[aria-label],[title]')].filter(shown)
-  .map(el => low([el.getAttribute('alt'), el.getAttribute('aria-label'), el.getAttribute('title')].join(' '))).join(' ');
+// D-271 (narrows D-268 cycle 2): text is NFKC-normalised with zero-width characters removed (low) and covers visible text
+// plus alt, aria-label and title. PAY stops ANYWHERE on the page: an amount next to a currency symbol, code or word (either
+// order, glued or spaced, digits or number words), a fee/price/cost/charge-type word within ~40 characters of a number,
+// payment phrases, and card fields. FORM_PAY (the bare fee words) stops only inside the registration form, so a free
+// webinar whose description talks about tuition fees still registers.
+const PAY = /(?:credit|debit) card|card number|pay now|proceed to pay|checkout|paid event|amount due|buy tickets?|purchase|\bpayments?\b|\bpaypal\b|\bupi\b|[$€£₹¥₩₱฿]\s?\d|(?:^|[^a-z])(?:usd|inr|eur|gbp|cad|aud|nzd|chf|jpy|cny|sgd|hkd|aed|zar|myr|idr|rs|rp)\.?\s?\d|\d\s?(?:[$€£₹¥]|(?:usd|inr|eur|gbp|cad|aud|nzd|chf|jpy|cny|sgd|hkd|aed|zar|myr|idr|rs|rp)(?![a-z]))|(?:\d|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|lakh|crore))\s?(?:dollars?|euros?|rupees?|yen|bucks)\b|\b(?:dollars?|euros?|rupees?|yen|bucks)\s?\d|\b(?:fees?|prices?|priced|pricing|costs?|costing|charges?|charged|chargeable|tuition|donations?|contributions?|tickets?)\b[^\d]{0,40}\d|\d[^\d]{0,40}\b(?:fees?|prices?|priced|pricing|costs?|costing|charges?|charged|chargeable|tuition|donations?|contributions?|tickets?)\b/;
+const FORM_PAY = /\b(?:fees?|tuition|costs?|costing|prices?|priced|pricing|charges?|charged|chargeable|payable|pay|paid|donations?|donate|contributions?|tickets?)\b/;
+const attrText = els => els.filter(shown).map(el => low([el.getAttribute('alt'), el.getAttribute('aria-label'), el.getAttribute('title'),
+  el.getAttribute('placeholder'), el.tagName === 'INPUT' && /^(?:submit|button)$/i.test(el.type) ? el.value : ''].join(' '))).join(' ');
+const payText = () => text() + ' ' + attrText([...document.querySelectorAll('[alt],[aria-label],[title]')]);
+// The registration form: the <form> holding the email field, else the nearest element holding every filled field and the button.
+const formText = (form, map, button) => {
+  let scope = form;
+  if (!scope) { scope = button.parentElement; while (scope && !Object.values(map).every(el => scope.contains(el))) scope = scope.parentElement; }
+  scope = scope || document.body;
+  const fields = [...scope.querySelectorAll('input, select, textarea')];
+  return [low(scope.innerText || scope.textContent), attrText([scope, ...scope.querySelectorAll('*')]), low(button.textContent || button.value),
+    ...fields.flatMap(el => [...(el.labels || [])].map(l => low(l.textContent)))].join(' ');
+};
 const STRONG = /^(?:register(?: now)?|reserve (?:my |your )?(?:spot|seat)|complete registration|confirm registration|register for (?:this|the) (?:webinar|meeting|event))$/;
 const WEAK = /^(?:submit|sign up)$/;
 const gather = () => {
@@ -255,6 +269,7 @@ const gather = () => {
     const label = low(b.tagName === 'INPUT' ? b.value : b.textContent).replace(/[.!>→]+$/, '').trim();
     return STRONG.test(label) || (WEAK.test(label) && sameForm && form.contains(b)); });
   if (buttons.length !== 1) return stop('submit_mismatch');
+  if (FORM_PAY.test(formText(form, map, buttons[0]))) return stop('payment');
   // D-268 cycle 2: any shown foreign frame anywhere on the page stops; only the invisible reCAPTCHA badge / size=invisible
   // frames, and the bframe popup (judged by challenge() above), are allowed.
   for (const f of document.querySelectorAll('iframe')) {
