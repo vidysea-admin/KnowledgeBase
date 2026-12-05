@@ -369,8 +369,7 @@ D271_STOP_OUTSIDE = [
     "<p>Tuition fee applies, pay at door</p>", "<p>Order total 5</p>", "<p>Only 9.99</p>", "<p>Fee: 2000</p>",
     "<table><tr><th>Ticket</th><th>Price</th></tr><tr><td>Standard</td><td>499</td></tr></table>",
     "<select><option>VIP $99</option></select>", "<p>Pay 20 percent</p>", "<p>fee: 500</p>", "<p>tuition fees are 12,000 per year</p>",
-    # by design (D-271): a currency amount anywhere stops, even a scholarship amount
-    "<p>Scholarships worth up to $50,000 available</p>",
+    # ("Scholarships worth up to $50,000 available" moved to D271D_REGISTER: D-271 fix cycle 2 masks informational amounts.)
 ]
 
 
@@ -447,4 +446,39 @@ D271_REGISTER_KNOWN = [
 @pytest.mark.parametrize("html", [outside(text) for text in D271_REGISTER_OUTSIDE] + D271_REGISTER_KNOWN)
 def test_d271c_free_pages_register(html):
     result, sb = attempt(html)
+    assert result["status"] == "submitted" and sb.last["clicks"] == 1, result
+
+
+# ---- D-271 fix cycle 2: date-only year stripping, more payment phrases, informational amounts (scratchpad d271c/p.js) ----
+D271D_STOP = [
+    # 1. a 19xx/20xx next to a pay word is a price, not a year
+    "Fee is 2000", "Fee of 2000", "Fee — 2027", "Fee – 2000", "Price: only 2000", "Registration: 1999", "Tickets: 2000",
+    "Contribution of 2000 per head", "fee (2000)", "Join for 1999 only", "Early bird 1999", "Admission 1999", "Pay 1999",
+    "Only 1999 for first 100", "Course fee for 2026 batch 2000", "Total 2027", "Fees<br>2000", "Pay 2000 later",
+    # 2. payment phrases anywhere
+    "Pay what you want", "Pay what u can", "pay what you wish", "Pay-what-you-can pricing", "Charges apply", "Charge applicable",
+    "Sponsor a seat", "Sponsor a ticket for a friend", "Sponsor a student", "Registration charges apply",
+    # 3. an amount near a pay word or payment phrase is still money
+    "Tuition: $50,000 per year", "Fee waiver worth $100 — pay $49", "Scholarship test fee ₹500",
+]
+
+
+@pytest.mark.parametrize("text", D271D_STOP)
+def test_d271d_prices_and_payment_phrases_stop(text):
+    stopped(*attempt(outside(text)), "payment")
+
+
+D271D_REGISTER = [
+    # 1. years in a date context
+    "Ivy League admissions 2027", "Batch of 2028", "Fall 2027 intake deadline 15 Jan 2027", "Class of 2027 tuition",
+    "Free webinar 12 December 2026 at 7 PM IST",
+    # 3. informational amounts with no pay word or payment phrase within 40 characters
+    "Average salary after MBA: $120,000", "Scholarships worth up to $50,000", "Scholarships worth up to $50,000 available",
+    "Median package of 25 LPA", "$2M raised", "scholarships of up to ₹5 lakh",
+]
+
+
+@pytest.mark.parametrize("text", D271D_REGISTER)
+def test_d271d_dates_and_informational_amounts_register(text):
+    result, sb = attempt(outside(text))
     assert result["status"] == "submitted" and sb.last["clicks"] == 1, result

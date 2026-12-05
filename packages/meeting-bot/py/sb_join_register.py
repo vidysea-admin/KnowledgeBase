@@ -220,19 +220,37 @@ const challenge = () => [...document.querySelectorAll('iframe')].some(el => CAPT
 const CUR = 'usd|inr|eur|gbp|cad|aud|nzd|chf|jpy|cny|sgd|hkd|aed|zar|myr|idr|rs|rp|kr|sek|nok|dkk|pln|brl|mxn|php|thb|ngn|bdt|pkr|lkr|npr';
 const NUMW = 'one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|lakh|crore';
 const MONEYW = 'dollars?|euros?|rupees?|yen|bucks';
-const PAYW = 'pay|paid|fees?|prices?|costs?|charges?|tuition|tickets?|book|seats?|enrol(?:l)?(?:ment)?s?|admissions?|registration|entry|total|subtotal|due|order|rate|only|donations?|contributions?';
+const PAYW = 'pay|paid|fees?|prices?|costs?|charges?|tuition|tickets?|book|seats?|enrol(?:l)?(?:ment)?s?|admissions?|registration|entry|total|subtotal|due|order|rate|only|donations?|contributions?|early bird';
 const MONTHS = String.raw`(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b\.?`;
 const COUNTS = 'seats|spots|universities|colleges|countries|years|months|weeks|days|minutes|mins|hours|hrs|speakers|students|attendees|people|participants|sessions|members|schools|courses|experts';
-const PAY = new RegExp(String.raw`(?:credit|debit) card|card number|pay now|proceed to (?:pay|checkout)|checkout|paid event|amount due|buy tickets?|purchase|\bpayments?\b|\bpaypal\b|\bupi\b|\bstripe\b|razorpay|\bpaytm\b|phonepe|\bgpay\b|google pay|apple pay|bank transfer|\binvoic\w*|\bbilled\b|\bbilling\b|\bsubscriptions?\b|\bpaid (?:webinar|session|seminar|workshop|course|class|masterclass)|\bnot free\b|(?:processing|handling|convenience) fees?|\bpay (?:on arrival|at (?:the )?(?:door|venue))|(?:register|enrol\w*|book|sign up) (?:&|and) pay\b|[$€£₹¥₩₱฿৳₦₫₺₴₽₲₵]\s?\d|(?:^|[^a-z])(?:${CUR})\.?\s?\d|\d\s?(?:[$€£₹¥]|(?:${CUR})(?![a-z]))|(?:\d|\b(?:${NUMW}))\s?(?:${MONEYW})\b|\b(?:${MONEYW})\s?\d`);
+const PAYPH = String.raw`(?:credit|debit) card|card number|pay now|proceed to (?:pay|checkout)|checkout|paid event|amount due|buy tickets?|purchase|\bpayments?\b|\bpaypal\b|\bupi\b|\bstripe\b|razorpay|\bpaytm\b|phonepe|\bgpay\b|google pay|apple pay|bank transfer|\binvoic\w*|\bbilled\b|\bbilling\b|\bsubscriptions?\b|\bpaid (?:webinar|session|seminar|workshop|course|class|masterclass)|\bnot free\b|(?:processing|handling|convenience) fees?|\bpay (?:on arrival|at (?:the )?(?:door|venue))|(?:register|enrol\w*|book|sign up) (?:&|and) pay\b|\bpay(?:-what\b| what (?:you|u) (?:want|can|wish))|\bcharges? (?:apply|applicable)\b|\bsponsor an? (?:seat|ticket|student)`;
+const AMTS = String.raw`[$€£₹¥₩₱฿৳₦₫₺₴₽₲₵]\s?\d|(?:^|[^a-z])(?:${CUR})\.?\s?\d|\d\s?(?:[$€£₹¥]|(?:${CUR})(?![a-z]))|(?:\d|\b(?:${NUMW}))\s?(?:${MONEYW})\b|\b(?:${MONEYW})\s?\d`;
+const PAY = new RegExp(PAYPH + '|' + AMTS);
 const SHAPE = new RegExp(String.raw`\d\s?\/-|\b\d+(?:\.\d+)?\s?(?:k|lakhs?|lacs?|crores?|cr)\b|\b\d{1,3}(?:,\d{3})+\b|\b(?:${PAYW})\b[^\d]{0,40}\d(?:[.,]?\d)+|\d(?:[.,]?\d)+[^\d]{0,40}\b(?:${PAYW})\b|\b(?:total|subtotal|due)\b[^\d]{0,10}\d`);
+// D-271 cycle 2: a 19xx/20xx is a year (stripped) in a date context; otherwise a pay word before it in the same sentence,
+// or "only/per/each" after it, keeps it as a price ("Fee is 2000", "Join for 1999 only"); with neither it is a year.
+const DATE_BEFORE = new RegExp(String.raw`(?:${MONTHS}\s*(?:\d{1,2}(?:st|nd|rd|th)?\s*,?\s*)?|\b\d{1,2}\s*[\/.-]\s*\d{1,2}\s*[\/.-]\s*|\b(?:class of|batch of|intake|fall|spring|summer|winter|session|edition|top|rank(?:ed)?|since|in|by|admissions)\s*[:,-]?\s*)$`);
+const DATE_AFTER = /^\s*[-\u2013]?\s*(?:intake|batch|admissions|ranking|cohort|session|graduates)\b/;
+const YEAR_PAY_BEFORE = new RegExp(String.raw`\b(?:${PAYW}|amount)\b[^.!?;|]*$`);
+const YEAR_PAY_AFTER = /^\s*(?:only|per\b|each|onwards|\/-)/;
 const unnoise = t => t.replace(/^\s*\d+[.)](?=\s)/gm, ' ')
   .replace(/\b\d{1,2}:\d{2}(?:\s*(?:am|pm)\b)?|\b\d{1,2}(?:\.\d{2})?\s*(?:am|pm)\b/g, ' ')
+  .replace(/\b(?:19|20)\d\d\b/g, (y, o, t) => { const b = t.slice(Math.max(0, o - 40), o), a = t.slice(o + 4, o + 44);
+    return DATE_BEFORE.test(b) || DATE_AFTER.test(a) || !(YEAR_PAY_BEFORE.test(b) || YEAR_PAY_AFTER.test(a)) ? ' ' : y; })
   .replace(new RegExp(String.raw`\b\d{1,2}(?:st|nd|rd|th)?\s*(?:of\s+)?${MONTHS}|\b${MONTHS}\s*\d{1,2}(?:st|nd|rd|th)?\b`, 'g'), ' ')
-  .replace(/(?<!\b(?:fees?|prices?|costs?|charges?|total|subtotal|due|pay|amount)\s*[:=-]?\s*)\b(?:19|20)\d\d\b/g, ' ')
-  .replace(/\b(?:session|part|week|day|module|step|lesson|chapter|round|batch|phase)\s*#?\d+\b|\b\d+\s*of\s*\d+\b|\btop\s+\d+\b/g, ' ')
+  .replace(/\b(?:session|part|week|day|module|step|lesson|chapter|round|batch|phase)\s*#?\d{1,3}\b|\b\d+\s*of\s*\d+\b|\btop\s+\d+\b/g, ' ')
   .replace(new RegExp(String.raw`\b\d[\d,.]*\+?\s*(?:k\s*)?(?:${COUNTS})\b`, 'g'), ' ');
 const flat = t => t.replace(/\s+/g, ' ').trim();
-const money = t => PAY.test(flat(t)) || SHAPE.test(flat(unnoise(t)));
+// D-271 cycle 2: an amount that only informs (salary, scholarship, package, funding, "worth", "up to", "raised") is masked
+// unless a pay word or payment phrase is within 40 characters of it ("Fee waiver worth $100 - pay $49" still stops).
+const AMT = new RegExp(String.raw`(?:[$€£₹¥₩₱฿৳₦₫₺₴₽₲₵]|\b(?:${CUR})\.?)\s?\d[\d,.]*(?:\s?(?:k|m|mn|million|bn|billion|lakhs?|lacs?|crores?|cr|lpa)\b)?|\b\d[\d,.]*\s?(?:k|m|mn|million|bn|billion|lakhs?|lacs?|crores?|cr|lpa|${CUR}|${MONEYW})\b`, 'g');
+const INFO_BEFORE = /\b(?:scholarships?|salary|salaries|stipends?|grants?|packages?|earn(?:ing)?s?|average|median|worth|up to|funding|aid|raised|roi)\b/;
+const INFO_AFTER = /^\s*(?:(?:in|of)\s+)?(?:scholarships?|salary|salaries|packages?|funding|raised|stipends?|grants?)\b/;
+const NEAR = new RegExp(String.raw`\b(?:pay|paid|fees?|prices?|costs?|charges?|tuition|tickets?|book|seats?|enrol\w*|admissions?|registration|entry|total|due|order)\b|` + PAYPH);
+const inform = t => t.replace(AMT, (m, o) => {
+  if (!INFO_BEFORE.test(t.slice(Math.max(0, o - 25), o)) && !INFO_AFTER.test(t.slice(o + m.length, o + m.length + 30))) return m;
+  return NEAR.test(t.slice(Math.max(0, o - 40), o) + ' ' + t.slice(o + m.length, o + m.length + 40)) ? m : ' '; });
+const money = t => { const u = inform(t); return PAY.test(flat(u)) || SHAPE.test(flat(unnoise(u))); };
 const FORM_PAY = /\b(?:fees?|tuition|costs?|costing|prices?|priced|pricing|charges?|charged|chargeable|payable|pay|paid|donations?|donate|contributions?|tickets?|premium|subscri\w*|upgrade\w*|membership|admissions?|enrol\w*|billing|invoic\w*|total)\b/;
 const attrs = el => [el.getAttribute('alt'), el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('placeholder'),
   el.tagName === 'INPUT' && /^(?:submit|button)$/i.test(el.type) ? el.value : ''].filter(Boolean).map(norm).join('\n');
