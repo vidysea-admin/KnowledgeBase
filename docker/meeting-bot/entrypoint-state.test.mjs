@@ -6,7 +6,7 @@
 // LKB_ENTRYPOINT_UNDER_TEST points the tests at another copy of the script (the falsification runs use it); LKB_TEST_SH names the shell.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, chmodSync, copyFileSync} from 'node:fs';
+import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, chmodSync, copyFileSync, symlinkSync} from 'node:fs';
 import {spawn, spawnSync} from 'node:child_process';
 import {tmpdir} from 'node:os';
 import {dirname, join, delimiter} from 'node:path';
@@ -212,8 +212,10 @@ function world(extraStubs = {}) {
   w.release = (f) => join(dir, 'rel/webinar-release', f);
   w.env = (extra = {}) => {
     const e = {...process.env};
-    for (const k of Object.keys(e)) if (/^(LKB_|BOT_|STUB_|VNC_|WEBINAR_|GEMINI_|MONGO)/.test(k)) delete e[k];
-    return {...e, ...SETTINGS, PATH: join(dir, 'bin') + delimiter + (process.env.PATH ?? ''), TMPDIR: w.posix('tmp'), XDG_RUNTIME_DIR: w.posix('xdg'),
+    for (const k of Object.keys(e)) if (/^(LKB_|BOT_|STUB_|VNC_|WEBINAR_|GEMINI_|MONGO|GOOGLE_WORKSPACE_)/.test(k)) delete e[k];
+    // D-273: a stub exported gws sign-in, so calendar runs with a bucket pass the start-up check; the D-273 test removes it.
+    if (!existsSync(join(dir, 'gws-creds.json'))) writeFileSync(join(dir, 'gws-creds.json'), '{"type":"authorized_user"}');
+    return {...e, ...SETTINGS, GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE: w.posix('gws-creds.json'), PATH: join(dir, 'bin') + delimiter + (process.env.PATH ?? ''), TMPDIR: w.posix('tmp'), XDG_RUNTIME_DIR: w.posix('xdg'),
       LKB_APP_DIR: w.posix('app'), LKB_BOT_PROFILE_DIR: w.posix('prof/bot-profile'), LKB_RELEASE_DIR: w.posix('rel/webinar-release'),
       LKB_RECORD_DIR: w.posix('rec'), LKB_STATE_PREFIX: PFX, LKB_SNAPSHOT_INTERVAL_S: '60', LKB_LEASE_RENEW_S: '30', LKB_STOP_WAIT_S: '3',
       STUB_LOG: w.posix('stub.log'), STUB_DIR: w.posix('stub'), STUB_BUCKET_DIR: w.posix('bucket'), ...extra};
@@ -1003,6 +1005,53 @@ test('B4-C3 repair: the lease is renewed once right before the pipeline starts (
     assert.ok(!w2.log().some((l) => l.includes('run-pipeline.mjs')));
     assert.match(readFileSync(w2.bucketFile('lease'), 'utf8'), /holder=intruder/, 'the other holder lease is left alone');
   } finally { w2.cleanup(); }
+});
+
+test('D-273: on the server (a bucket) the mail and calendar loop needs an exported gws sign-in file; the laptop run does not', T, () => {
+  const cal = {LKB_ATTENDANCE_ACCOUNT: 'bot@example.org'};
+  const refused = [
+    ['bucket, no sign-in file setting', true, (w, e) => { delete e.GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE; }, /missing setting\(s\):.*GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE/],
+    ['bucket, a blank sign-in file setting', true, (w, e) => { e.GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE = '  '; }, /missing setting\(s\):.*GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE/],
+    ['bucket, the file does not exist', true, (w, e) => { e.GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE = w.posix('nope.json'); }, /GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE does not name a readable, non-empty file/],
+    ['bucket, the file is empty', true, (w, e) => { writeFileSync(join(w.dir, 'empty.json'), ''); e.GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE = w.posix('empty.json'); }, /does not name a readable, non-empty file/],
+    ['bucket, the setting names a directory', true, (w, e) => { e.GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE = w.posix('outside'); }, /does not name a readable, non-empty file/],
+    ['bucket, a link to nothing', true, (w, e) => { symlinkSync(join(w.dir, 'nope.json'), join(w.dir, 'dangling.json')); e.GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE = w.posix('dangling.json'); }, /does not name a readable, non-empty file/],
+    ['no bucket, a setting that names a missing file', false, (w, e) => { e.GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE = w.posix('nope.json'); }, /does not name a readable, non-empty file/],
+  ];
+  for (const [label, bucket, edit, want] of refused) {
+    const w = world();
+    try {
+      const env = (bucket ? w.bucketEnv : w.env)(cal);
+      edit(w, env);
+      const r = w.run(env);
+      assert.equal(r.status, 78, `${label}: ${r.out}`);
+      assert.match(r.out, want, label);
+      assert.ok(!r.out.includes('authorized_user'), `${label}: file content printed`);
+      assert.ok(!/nope\.json|empty\.json|dangling\.json|[\/]outside/.test(r.out), `${label}: the path was printed`);
+      assert.equal(calls(w, /.*/).length, 0, `${label}: no bucket call`);
+      assert.equal(nodeCalls(w).length, 0, `${label}: nothing started`);
+    } finally { w.cleanup(); }
+  }
+  const allowed = [
+    ['laptop (no bucket) with no sign-in file setting uses the gws volume', false, cal, (w, e) => { delete e.GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE; }],
+    ['bucket, queue only (no calendar) needs no sign-in file', true, {LKB_SEND_NOW_QUEUE: '1'}, (w, e) => { delete e.GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE; }],
+    ['bucket, calendar with a readable file', true, cal, () => {}],
+    ['bucket, calendar with a link to a readable file', true, cal, (w, e) => { symlinkSync(join(w.dir, 'gws-creds.json'), join(w.dir, 'link.json')); e.GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE = w.posix('link.json'); }],
+    ['bucket, queue only: a bad sign-in file setting is ignored when the calendar loop is off', true, {LKB_SEND_NOW_QUEUE: '1'}, (w, e) => { e.GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE = w.posix('nope.json'); }],
+    ['doctor mode with a calendar account checks nothing', true, {...cal, BOT_MODE: 'doctor'}, (w, e) => { delete e.GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE; }],
+  ];
+  for (const [label, bucket, extra, edit] of allowed) {
+    const w = world();
+    try {
+      const env = (bucket ? w.bucketEnv : w.env)(extra);
+      edit(w, env);
+      // A run-mode loop runs until stopped: start it, let the pipeline stub signal ready, then stop it (as the other calendar tests do).
+      const r = extra.BOT_MODE === 'doctor' ? w.run(env) : w.runWithTerm(env);
+      assert.ok(!/\[bot-settings\] cannot start/.test(r.out), `${label}: ${r.out}`);
+      assert.notEqual(r.status, 78, `${label}: ${r.out}`);
+      if (extra.BOT_MODE !== 'doctor') assert.ok(nodeCalls(w).length > 0, `${label}: the loop did not start: ${r.out}`);
+    } finally { w.cleanup(); }
+  }
 });
 
 test('plan A4 (D-257): a missing or wrong setting stops the start with the setting named (never its value), before any bucket call or node', T, () => {
