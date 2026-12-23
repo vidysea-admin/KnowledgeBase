@@ -42,8 +42,8 @@ export interface AskFastOptions {
  * refine. `askV2` (the multi-step graph) is untouched and reached with `filters.mode = "deep"`. Response shape is `AskV2Result`;
  * `scored` is empty because nothing is LLM-scored here.
  *
- * ask-trust (ISS-AFR-001..004): the verdict comes from the grounding check (sentences it dropped make it "ambiguous", which the
- * answer policy routes to review). Web search runs when retrieval is empty OR when the retrieved sources could not support an
+ * ask-trust (ISS-AFR-001..004, D-191): sentences the grounding check drops are reported (reason + removedSentences) and only
+ * the supported ones are returned. Web search runs when retrieval is empty OR when the retrieved sources could not support an
  * answer (the model abstained or the judge rejected every sentence); if that also fails the result is an honest
  * insufficient-coverage answer, never a thrown refusal. After the deadline the orphaned run starts no further provider call and
  * the returned auditLog is a snapshot.
@@ -132,10 +132,10 @@ export async function askFastV2(query: string, tree: TreeIndexNode, deps: AskV2D
       const webCited = web.filter((_w, i) => ids.has(`web-${i}`));
       s.result = { ...s.result, sources: { internal, web: webCited } };
     }
-    // ISS-AFR-001: sentences the grounding judge dropped mean the answer is only partly supported; the policy reviews "ambiguous".
+    // D-191: sentences the grounding judge dropped are reported (reason + removedSentences) and the supported rest stays releasable, as in deep
+    // mode and on the web path. Do not downgrade the verdict for a drop: the answer policy withholds the WHOLE answer on "ambiguous".
     const dropped = s.result!.removedSentences ?? 0;
-    if (!web.length && dropped > 0) s.result = { ...s.result!, verdict: "ambiguous",
-      reason: `${dropped} drafted sentence(s) failed the grounding check and were removed; the remaining answer is only partly supported` };
+    if (!web.length && dropped > 0) s.result = { ...s.result!, reason: `${s.result!.reason}; ${dropped} drafted sentence(s) failed the grounding check and were removed` };
     return s.result!;
   };
   let timer: ReturnType<typeof setTimeout> | undefined;

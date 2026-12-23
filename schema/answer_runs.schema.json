@@ -157,6 +157,10 @@
         "insufficient_coverage": {
           "type": "boolean"
         },
+        "removedSentences": {
+          "type": "integer",
+          "minimum": 0
+        },
         "sources": {
           "type": "object",
           "properties": {

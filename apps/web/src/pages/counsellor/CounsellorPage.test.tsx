@@ -26,6 +26,11 @@ describe("counsellor authenticated consumer", () => {
     expect(screen.getByRole("link", { name: "spk:2 · 12–19s" })).toHaveAttribute("href", "/sessions/session%2Fone#turn-t%2F1");
     expect(screen.getByText("Check eligibility first.")).toBeInTheDocument(); expect(screen.queryByRole("link", { name: "Unsafe" })).toBeNull();
   });
+  test("D-191: a trimmed answer shows on screen how many sentences were removed", async () => {
+    vi.spyOn(askApi, "ask").mockResolvedValue(response({ removedSentences: 2 }));
+    mount(); submit();
+    expect(await screen.findByTestId("ask-removed-note")).toHaveTextContent("2 sentences that did not pass the answer check were removed from this answer.");
+  });
   test("voice conversation submits recognized transcript and reads qualified answer automatically", async () => {
     const spy = vi.spyOn(askApi, "ask").mockResolvedValue(response({ insufficient_coverage: true, auditLog: [{ step: "web_fallback_unavailable" }] }));
     mount(); fireEvent.click(screen.getByRole("checkbox")); fireEvent.click(screen.getByRole("button", { name: "Ask by voice" }));

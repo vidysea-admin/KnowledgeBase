@@ -406,6 +406,7 @@ export interface StoredAnswerRun {
     }[];
     web_used: boolean;
     insufficient_coverage: boolean;
+    removedSentences?: number;
     sources: {
       /**
        * @minItems 0

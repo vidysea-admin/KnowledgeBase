@@ -7,7 +7,7 @@ import type { AskResponse } from "../../api/types.js";
 import { safeHttpUrl } from "../../safe-url.js";
 import { Avatar } from "./Avatar.js";
 import { BrowserVoice, type VoiceState } from "./voice.js";
-import { coverageNote, sessionRef, sourceQuotes, spokenAnswer } from "./provenance.js";
+import { coverageNote, removedNote, sessionRef, sourceQuotes, spokenAnswer } from "./provenance.js";
 
 type ConversationSession = { owner: string; language: string };
 
@@ -107,6 +107,7 @@ export function CounsellorPage(): React.ReactElement {
     {answer && <>
       <section className="card"><h2>Answer</h2><p style={{ whiteSpace: "pre-wrap" }}>{answer.answer}</p>
         {coverageNote(answer) && <p role="status">{coverageNote(answer)}</p>}
+        {removedNote(answer) && <p data-testid="ask-removed-note">{removedNote(answer)}</p>}
         <p>Coverage verdict: {answer.verdict}{answer.reason ? ` — ${answer.reason}` : ""}</p>
         <button type="button" onClick={() => { stop(); setError(null); voice.current?.speak(spokenAnswer(answer), language); }}>Read answer aloud</button>
       </section>

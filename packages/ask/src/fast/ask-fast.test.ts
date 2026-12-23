@@ -193,14 +193,17 @@ function scripted(draft: (ids: string[]) => unknown, keep: (id: string) => boole
 }
 const oneSentence = (ids: string[]) => ({ sentences: [{ text: "A visa requires a form.", sourceIds: [ids[0]!] }] });
 
-test("[ISS-AFR-001] the verdict reflects the grounding check: dropped sentences make it 'ambiguous', not a hard-coded 'correct'", async () => {
+test("[D-191][ISS-AFR-001] dropped sentences are reported, and the supported rest is not downgraded to 'ambiguous'", async () => {
   const two = (ids: string[]) => ({ sentences: [{ text: "A visa requires a form.", sourceIds: [ids[0]!] }, { text: "It costs 90 euros.", sourceIds: [ids[0]!] }] });
   const partial = await askFastV2("visa form", tree, fixture({ complete: scripted(two, (id) => id === "sentence-0").complete }).deps);
-  assert.equal(partial.verdict, "ambiguous"); assert.equal(partial.removedSentences, 1);
-  assert.equal(partial.insufficient_coverage, false); assert.match(partial.reason, /1 .*sentence/i);
+  assert.equal(partial.verdict, "correct", "same as deep mode: the verdict grades retrieval, removedSentences reports the drop");
+  assert.equal(partial.removedSentences, 1);
+  assert.equal(partial.insufficient_coverage, false); assert.match(partial.reason, /1 drafted sentence\(s\) failed the grounding check and were removed/);
   assert.match(partial.answer, /visa requires a form/i); assert.ok(!/90 euros/.test(partial.answer));
   const full = await askFastV2("visa form", tree, fixture({ complete: scripted(two, () => true).complete }).deps);
-  assert.equal(full.verdict, "correct"); assert.equal(full.removedSentences, undefined);
+  assert.equal(full.verdict, "correct"); assert.equal(full.removedSentences, undefined); assert.ok(!/removed/.test(full.reason));
+  const none = await askFastV2("visa form", tree, fixture({ complete: scripted(two, () => false).complete, tavilySearchFn: undefined }).deps);
+  assert.equal(none.insufficient_coverage, true, "nothing supported: still no answer"); assert.ok(!/visa requires a form/i.test(none.answer));
 });
 
 test("[ISS-AFR-003] irrelevant top-k yields an honest insufficient answer, not a thrown refusal; a model abstain (sentences: []) is the same channel", async () => {

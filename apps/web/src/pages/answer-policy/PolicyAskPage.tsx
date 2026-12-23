@@ -7,6 +7,7 @@ import { useAskHandoff } from "../search/AskHandoff.js";
 import { AnswerSources } from "./AnswerSources.js";
 import { AiUsageSummary } from "../../components/AiUsageSummary.js";
 import { normalizePolicyQuestion } from "./question.js";
+import { removedNote } from "../counsellor/provenance.js";
 import { answerHistory, answerSuggestions, directAnswer, askWithPolicy, listPolicies, reportAnswerConflict, saveAnswerFeedback,
   type AppliedAnswer, type HistoryItem, type SavedPolicy } from "./client.js";
 
@@ -126,6 +127,7 @@ export function PolicyAskPage(): React.ReactElement {
       {(result.answer || result.auditLog.length > 0) && <p>{result.web_used ? "Web fallback used." : result.auditLog.some((a) => a.step.startsWith("web_fallback_unavailable")) ? "Web fallback unavailable." : "Web fallback not used."}</p>}
       <AiUsageSummary entries={result.auditLog} />
       {result.answer ? <p style={{ whiteSpace: "pre-wrap" }}>{result.answer}</p> : <p>Candidate withheld: {result.state}. {result.state === "refused" || result.state === "stale" ? result.reason : "Authorized review or a new query with supported evidence is required."}</p>}
+      {removedNote(result) && <p data-testid="ask-removed-note">{removedNote(result)}</p>}
     </section><AnswerSources answer={result} excerpts={evidenceMode} />
       <section className="card"><h2>Follow-up questions</h2>{result.followUps.map((q) => <button key={q} disabled={busy} onClick={() => setQuery(q)}>{q}</button>)}</section>
       <WriteScope><section className="card"><h2>Feedback for this answer</h2><label htmlFor="answer-feedback">Feedback note</label><input id="answer-feedback" maxLength={500} value={feedback} disabled={busy} onChange={(e) => setFeedback(e.target.value)} />

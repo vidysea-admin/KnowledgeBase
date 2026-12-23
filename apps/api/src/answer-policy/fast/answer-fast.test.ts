@@ -2,6 +2,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import type { TreeIndexNode } from "@lkb/core";
 import type { AskV2Deps } from "@lkb/ask";
 import { createAnswerPolicyService } from "../service.js";
@@ -14,6 +16,10 @@ import type { VerifyEvidence } from "../answer-records.js";
 
 const actor = { actor: "api-key:tenant-a" }, sha = (s: string) => createHash("sha256").update(s).digest("hex");
 const TEXT = "Fee is 100.";
+/** The stored-run schema is also the collection validator (migrations/20261014200000), so a saved answer must satisfy it. */
+const load = createRequire(import.meta.url), ajv = new (load("ajv/dist/2020.js").default)({ strict: false, allErrors: true });
+load("ajv-formats").default(ajv);
+const validStoredRun = ajv.compile(JSON.parse(readFileSync(new URL("../../../../../schema/answer_runs.schema.json", import.meta.url), "utf8")));
 const input = (over: Record<string, unknown> = {}) => ({ query: "What is the fee?", questionClass: "fees", evidenceMode: true, filters: { sessionIds: [], sources: "all" }, ...over });
 const result = (json: unknown) => ({ json, text: JSON.stringify(json), provider: "offline", model: "fixture", costUsd: 0, usage: { inputTokens: 1, outputTokens: 1 } });
 
@@ -177,13 +183,19 @@ function script(r: ReturnType<typeof rig>, keep: (id: string, round: number) => 
   };
 }
 
-test("[ISS-AFR-001] a default-path answer whose grounding check dropped sentences is verdict 'ambiguous' and goes to review, not straight to allowed", async () => {
+test("[D-191][ISS-AFR-001] some sentences dropped: the supported ones are released with the removed count, not withheld for review", async () => {
   const partial = rig(); script(partial, (id) => id === "sentence-0", [TEXT, "Extra claim."]);
   const out = await run(partial);
-  assert.equal(out.verdict, "ambiguous"); assert.equal(out.state, "review"); assert.equal(out.answer, "");
+  assert.equal(out.state, "allowed"); assert.equal(out.answer, TEXT); assert.equal(out.removedSentences, 1);
+  const saved = (await partial.records.get("tenant-a", out.runId))!;
+  assert.equal(saved.candidate.removedSentences, 1);
+  assert.ok(validStoredRun({ _id: sha("stored"), ...saved }), JSON.stringify(validStoredRun.errors));
   const full = rig(); script(full, () => true, [TEXT, "Extra claim."]);
   const ok = await run(full);
-  assert.equal(ok.verdict, "correct"); assert.equal(ok.state, "allowed");
+  assert.equal(ok.state, "allowed"); assert.equal(ok.removedSentences, undefined);
+  const none = rig(); none.deps.tavilySearchFn = undefined; script(none, () => false, [TEXT, "Extra claim."]);
+  const refused = await run(none);
+  assert.equal(refused.state, "refused"); assert.equal(refused.answer, "");
 });
 
 test("[ISS-AFR-003] irrelevant retrieval is a persisted, honest refusal (insufficient coverage), never a thrown 503", async () => {

@@ -18,6 +18,11 @@ export function coverageNote(result: AskResponse): string {
   return unavailable ? "Internal knowledge was insufficient and the web fallback is unavailable."
     : "Internal knowledge was insufficient; no supporting web answer was returned.";
 }
+/** D-191: a trimmed answer says so, on screen and when read aloud. */
+export function removedNote(result: AskResponse): string {
+  const count = result.removedSentences ?? 0;
+  return result.answer && count > 0 ? `${count} ${count === 1 ? "sentence that did not pass the answer check was" : "sentences that did not pass the answer check were"} removed from this answer.` : "";
+}
 export function spokenAnswer(result: AskResponse): string {
-  return [coverageNote(result), result.answer].filter(Boolean).join(" ");
+  return [coverageNote(result), result.answer, removedNote(result)].filter(Boolean).join(" ");
 }

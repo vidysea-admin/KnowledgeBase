@@ -40,6 +40,16 @@ test.each(["Web search was unavailable and no internal source supported an answe
     expect(screen.queryByText("Web fallback not used.")).not.toBeInTheDocument();
   });
 
+test.each([[2, "2 sentences that did not pass the answer check were removed from this answer."], [1, "1 sentence that did not pass the answer check was removed from this answer."], [0, null]] as const)(
+  "D-191: a released answer says how many sentences that did not pass the answer check were removed (%s)", async (removedSentences, note) => {
+    vi.spyOn(client, "askWithPolicy").mockResolvedValue({ ...response(), removedSentences });
+    mount();
+    await screen.findByRole("option", { name: "fees v3 (fees)" });
+    fireEvent.click(screen.getByRole("button", { name: "Ask" }));
+    await screen.findByRole("heading", { name: "Answer status: allowed" });
+    if (note) expect(screen.getByText(note)).toBeInTheDocument(); else expect(screen.queryByText(/removed from this answer/)).not.toBeInTheDocument();
+  });
+
 test("URL handoff is prefill only; explicit current-key Ask submits selected immutable version and effective filters", async () => {
   const ask = vi.spyOn(client, "askWithPolicy").mockResolvedValue(response()); mount();
   await screen.findByRole("option", { name: "fees v3 (fees)" });
