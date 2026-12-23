@@ -23,8 +23,9 @@ export interface PublishedAnswer extends AskV2Result {
   runId: string; state: AnswerRun["state"] | "stale"; policy: AppliedPolicy | null;
   candidateDigest: string; evidenceDigest: string; followUps: string[];
   confidence: { basis: "maximum retrieval score"; score: number | null; calibrated: false };
-  sourceEvidence: AnswerRun["evidence"];
+  sourceEvidence: AnswerRun["evidence"]; timedOut?: true; // timedOut: time limit hit, evidence unknown; derived on read, never stored
 }
+const TIMED_OUT = "This question took too long to answer, so the search did not finish. It does not mean there is no evidence. Please try again.";
 function failure(code: AnswerWorkflowError["code"], message: string): never { throw new AnswerWorkflowError(code, message); }
 function boundedGraphReferences(value: unknown): value is NonNullable<AnswerFilters["speakerRefs"]> {
   return Array.isArray(value) && value.length <= 16 && value.every(id => typeof id === "string");
@@ -148,10 +149,11 @@ export function createAnswerWorkflow(policies: AnswerPolicyService, store: Answe
       && run.candidate.insufficient_coverage && !run.candidate.web_used && !run.evidence.length
       && !run.candidate.sources.internal.length && !run.candidate.sources.web.length
       && !conflicts.length && !run.parentRunId && !run.resolutionId;
-    try { await snapshotFreshness(t, run, freshEmptyRefusal); } catch {
+    const timedOut = run.state === "refused" && !run.evidence.length && run.candidate.auditLog.some(entry => entry.jobKind === "ask.fast_deadline");
+    try { await snapshotFreshness(t, run, freshEmptyRefusal || timedOut); } catch {
       current = false;
       // The diagnosis re-runs the verifier; if it throws too, degrade to the generic stale wording (as deep does), never a 500 after the run is persisted.
-      if (initialMode === "fast" && !freshEmptyRefusal) try { whyNot = await whyUnverified(t, run.evidence, verify); } catch { whyNot = undefined; }
+      if (initialMode === "fast" && !freshEmptyRefusal && !timedOut) try { whyNot = await whyUnverified(t, run.evidence, verify); } catch { whyNot = undefined; }
     }
     if (run.parentRunId && run.resolutionId) {
       try {
@@ -167,9 +169,9 @@ export function createAnswerWorkflow(policies: AnswerPolicyService, store: Answe
     const emptyReason = run.candidate.auditLog.some(entry => entry.jobKind === "ask.web_fallback_unavailable")
       ? "Web search was unavailable and no internal source supported an answer."
       : "No matching evidence was found for this question.";
-    const redact = !current || freshEmptyRefusal;
+    const redact = !current || freshEmptyRefusal || timedOut;
     const scores = redact ? [] : run.candidate.scored.map((s) => s.score).filter((s): s is number => typeof s === "number" && Number.isFinite(s));
-    return { ...run.candidate, ...(redact ? { sources: { internal: [], web: [] }, scored: [], auditLog: [], reason: current ? emptyReason : whyNot ?? "Stored candidate, policy or source evidence changed, was withdrawn, or cannot be verified." } : {}),
+    return { ...run.candidate, ...(redact ? { sources: { internal: [], web: [] }, scored: [], auditLog: [], reason: timedOut ? TIMED_OUT : current ? emptyReason : whyNot ?? "Stored candidate, policy or source evidence changed, was withdrawn, or cannot be verified." } : {}), ...(timedOut ? { timedOut } : {}),
       answer: state === "allowed" || state === "approved" ? run.candidate.answer : "", runId: run.id, state,
       policy: run.policy ? { policyId: run.policy.policyId, version: run.policy.version, questionClass: run.policy.questionClass,
         mode: run.policy.mode, style: run.policy.style, onInsufficient: run.policy.onInsufficient, citations: run.policy.citations } : null,

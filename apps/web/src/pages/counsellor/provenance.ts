@@ -12,6 +12,7 @@ export function sourceQuotes(source: AskInternalSource): Quote[] {
     && Number.isFinite(quote.tStart) && quote.tStart >= 0 && Number.isFinite(quote.tEnd) && quote.tEnd >= quote.tStart) : [];
 }
 export function coverageNote(result: AskResponse): string {
+  if (result.timedOut) return result.reason;
   if (!result.insufficient_coverage) return "";
   if (result.web_used) return "Internal knowledge was insufficient; this answer also uses web sources.";
   const unavailable = result.auditLog.some((event) => event.step.startsWith("web_fallback_unavailable"));

@@ -108,7 +108,7 @@ export function CounsellorPage(): React.ReactElement {
       <section className="card"><h2>Answer</h2><p style={{ whiteSpace: "pre-wrap" }}>{answer.answer}</p>
         {coverageNote(answer) && <p role="status">{coverageNote(answer)}</p>}
         {removedNote(answer) && <p data-testid="ask-removed-note">{removedNote(answer)}</p>}
-        <p>Coverage verdict: {answer.verdict}{answer.reason ? ` — ${answer.reason}` : ""}</p>
+        {!answer.timedOut && <p>Coverage verdict: {answer.verdict}{answer.reason ? ` — ${answer.reason}` : ""}</p>}
         <button type="button" onClick={() => { stop(); setError(null); voice.current?.speak(spokenAnswer(answer), language); }}>Read answer aloud</button>
       </section>
       <section className="card"><h2>Internal sources ({answer.sources.internal.length})</h2>

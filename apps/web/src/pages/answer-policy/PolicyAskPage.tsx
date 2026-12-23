@@ -122,7 +122,7 @@ export function PolicyAskPage(): React.ReactElement {
     {(error || handoff.error) && <div className="card" role="alert">{error ?? handoff.error}</div>}{notice && <p role="status">{notice}</p>}
     {result && <><section className="card" role="status"><h2>Answer status: {result.state}</h2>
       <p>{result.policy ? `Applied ${result.policy.policyId} v${result.policy.version}: ${result.policy.mode}, ${result.policy.style}, ${result.policy.onInsufficient}.` : "No matching saved policy; conservative citations-required default."}</p>
-      <p>Retrieval verdict: {result.verdict}. Coverage: {result.insufficient_coverage ? "insufficient" : "supported by retrieved context"}.</p>
+      <p>{result.timedOut ? "The search did not finish, so coverage is unknown." : <>Retrieval verdict: {result.verdict}. Coverage: {result.insufficient_coverage ? "insufficient" : "supported by retrieved context"}.</>}</p>
       <p>Retrieval confidence: {result.confidence.score === null ? "unavailable" : result.confidence.score.toFixed(3)} ({result.confidence.basis}; uncalibrated, not factual certainty).</p>
       {(result.answer || result.auditLog.length > 0) && <p>{result.web_used ? "Web fallback used." : result.auditLog.some((a) => a.step.startsWith("web_fallback_unavailable")) ? "Web fallback unavailable." : "Web fallback not used."}</p>}
       <AiUsageSummary entries={result.auditLog} />

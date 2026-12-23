@@ -45,7 +45,7 @@ function rig(o: { arms?: boolean; extra?: boolean; verify?: VerifyEvidence } = {
       return result({ sentences: [{ text: TEXT, sourceIds: [value.context.sources[0].sourceId] }] });
     } };
   const workflow = createAnswerWorkflow(policies, records, o.verify ?? (async () => true));
-  return { workflow, deps, tree, kinds, tavily: () => tavily, records };
+  return { workflow, deps, tree, kinds, tavily: () => tavily, records, policies };
 }
 const run = (r: ReturnType<typeof rig>, over: Record<string, unknown> = {}) => r.workflow.execute("tenant-a", input(over), actor, r.tree, r.deps);
 
@@ -215,4 +215,55 @@ test("[ISS-AFR-002] irrelevant retrieval reaches the web fallback when filters.s
   assert.equal(r.tavily(), 1);
   assert.equal(out.web_used, true); assert.equal(out.state, "allowed"); assert.equal(out.sources.web.length, 1);
   assert.deepEqual(out.sources.internal, []); assert.equal(out.answer, TEXT);
+});
+
+// ---- a time-limit refusal is not a "no evidence" refusal ------------------------------------------------------------------
+const TIMEOUT = "This question took too long to answer, so the search did not finish. It does not mean there is no evidence. Please try again.";
+const NO_EVIDENCE = /no matching evidence|no supporting source|web search was unavailable|cannot be verified/i;
+/** Runs `ask` with a 30 ms fast deadline (the env the service sets) against a provider that never answers. */
+async function timedOutRun(r: ReturnType<typeof rig>, over: Record<string, unknown> = {}) {
+  const before = process.env.LKB_ASK_FAST_DEADLINE_MS;
+  process.env.LKB_ASK_FAST_DEADLINE_MS = "30";
+  try { return await run(r, over); } finally { if (before === undefined) delete process.env.LKB_ASK_FAST_DEADLINE_MS; else process.env.LKB_ASK_FAST_DEADLINE_MS = before; }
+}
+function assertTimeout(out: Awaited<ReturnType<typeof run>>, state: string) {
+  assert.equal(out.reason, TIMEOUT); assert.equal(out.timedOut, true); assert.equal(out.state, state);
+  assert.equal(out.answer, ""); assert.deepEqual(out.auditLog, []); assert.deepEqual(out.scored, []);
+  assert.deepEqual(out.sources, { internal: [], web: [] }); assert.deepEqual(out.sourceEvidence, []);
+  assert.doesNotMatch(JSON.stringify(out), /deadline|\b30 ms\b|filters\.mode|fixture-private/i, "no raw internals");
+}
+
+test("a fast Ask that hits its deadline says it took too long, live, in history and when reopened, with the real verifier", async () => {
+  const { r } = realVerifierRig(); r.deps.complete = () => new Promise(() => {});
+  const out = await timedOutRun(r);
+  assertTimeout(out, "refused");
+  assertTimeout((await r.workflow.get("tenant-a", out.runId)).result, "refused");
+  assertTimeout((await r.workflow.history("tenant-a"))[0]!.result, "refused");
+  const stored = (await r.records.get("tenant-a", out.runId))!;
+  assert.ok(validStoredRun({ _id: sha("stored"), ...stored }), JSON.stringify(validStoredRun.errors));
+  assert.equal(Object.hasOwn(stored.candidate, "timedOut"), false, "the flag is derived on read; the stored shape is unchanged");
+});
+
+test("a deadline hit after web search failed still reports the time limit, not the web failure", async () => {
+  const r = rig({ verify: async () => false }); let answered = 0;
+  r.deps.tavilySearchFn = async () => { throw new Error("fixture-private-detail"); };
+  r.deps.complete = async () => { answered++; return result({ sentences: [] }); };
+  const write = r.deps.write; r.deps.write = async (entry) => { await write(entry); if (entry.kind === "ask.web_fallback_unavailable") await new Promise((done) => setTimeout(done, 80)); };
+  const out = await timedOutRun(r);
+  assert.equal(answered, 1); assertTimeout(out, "refused");
+});
+
+test("a timed-out run whose policy later changed reopens as stale but still says it took too long", async () => {
+  const r = rig({ verify: async () => false }); r.deps.complete = () => new Promise(() => {});
+  const out = await timedOutRun(r);
+  await r.policies.save("tenant-a", "fees", { questionClass: "fees", mode: "internal-only", style: "concise", onInsufficient: "review", citations: "required", note: "later" }, actor);
+  assertTimeout((await r.workflow.get("tenant-a", out.runId)).result, "stale");
+});
+
+test("answers and no-evidence refusals are never labelled as timed out", async () => {
+  assert.equal((await run(rig())).timedOut, undefined);
+  const none = rig({ arms: false, verify: async () => false }); none.deps.tavilySearchFn = undefined;
+  const out = await run(none);
+  assert.equal(out.timedOut, undefined); assert.match(out.reason, NO_EVIDENCE);
+  assert.equal((await none.workflow.get("tenant-a", out.runId)).result.timedOut, undefined);
 });

@@ -31,6 +31,13 @@ describe("counsellor authenticated consumer", () => {
     mount(); submit();
     expect(await screen.findByTestId("ask-removed-note")).toHaveTextContent("2 sentences that did not pass the answer check were removed from this answer.");
   });
+  test("a timed-out answer shows the retry message once and no coverage verdict", async () => {
+    const reason = "This question took too long to answer. Please try again.";
+    vi.spyOn(askApi, "ask").mockResolvedValue(response({ answer: "", verdict: "incorrect", reason, timedOut: true, insufficient_coverage: true, sources: { internal: [], web: [] } }));
+    mount(); submit();
+    expect(await screen.findByText(reason)).toBeInTheDocument();
+    expect(screen.queryByText(/Coverage verdict|Internal knowledge was insufficient/)).toBeNull();
+  });
   test("voice conversation submits recognized transcript and reads qualified answer automatically", async () => {
     const spy = vi.spyOn(askApi, "ask").mockResolvedValue(response({ insufficient_coverage: true, auditLog: [{ step: "web_fallback_unavailable" }] }));
     mount(); fireEvent.click(screen.getByRole("checkbox")); fireEvent.click(screen.getByRole("button", { name: "Ask by voice" }));

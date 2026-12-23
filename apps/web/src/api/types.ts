@@ -189,5 +189,7 @@ export interface AskResponse {
   excludedSessions?: number;
   /** D-191: answer sentences removed by the grounding judge; count only. */
   removedSentences?: number;
+  /** The Ask hit its time limit before finishing; coverage is unknown and `reason` carries the retry message. */
+  timedOut?: boolean;
   exclusionReasons?: Record<string, number>;
 }

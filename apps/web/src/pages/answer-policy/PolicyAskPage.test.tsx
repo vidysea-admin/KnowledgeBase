@@ -40,6 +40,19 @@ test.each(["Web search was unavailable and no internal source supported an answe
     expect(screen.queryByText("Web fallback not used.")).not.toBeInTheDocument();
   });
 
+test.each(["live", "history"])("a timed-out question shows the retry message and claims nothing about coverage (%s)", async from => {
+  const reason = "This question took too long to answer. Please try again.";
+  const reply = { ...response("refused"), verdict: "incorrect", reason, timedOut: true, sources: { internal: [], web: [] }, insufficient_coverage: true };
+  if (from === "live") vi.spyOn(client, "askWithPolicy").mockResolvedValue(reply);
+  else vi.spyOn(client, "answerHistory").mockResolvedValue({ history: [{ id: "run-1", query: "slow question", questionClass: "fees", createdAt: "2026-12-23", reason: "no-sources", evidenceMode: true, filters: { sessionIds: [], sources: "all" }, result: reply }] });
+  mount();
+  await screen.findByRole("option", { name: "fees v3 (fees)" });
+  fireEvent.click(await screen.findByRole("button", { name: from === "live" ? "Ask" : "slow question" }));
+  expect(await screen.findByText("Candidate withheld: refused. " + reason)).toBeInTheDocument();
+  expect(screen.getByText("The search did not finish, so coverage is unknown.")).toBeInTheDocument();
+  expect(screen.queryByText(/Coverage: insufficient/)).not.toBeInTheDocument();
+});
+
 test.each([[2, "2 sentences that did not pass the answer check were removed from this answer."], [1, "1 sentence that did not pass the answer check was removed from this answer."], [0, null]] as const)(
   "D-191: a released answer says how many sentences that did not pass the answer check were removed (%s)", async (removedSentences, note) => {
     vi.spyOn(client, "askWithPolicy").mockResolvedValue({ ...response(), removedSentences });
