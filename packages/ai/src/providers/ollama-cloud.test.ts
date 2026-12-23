@@ -128,3 +128,18 @@ test("HTTP 429 is retried a bounded number of times; 5xx, other statuses and exh
   await assert.rejects(new OllamaCloudProvider(off, { apiKey: "test-key", retryDelaysMs: [] }).complete(job), /HTTP 429/);
   assert.equal(off.calls.length, 1);
 });
+
+test("a caller's abort cancels the cloud request, and no retry starts after it", async () => {
+  const caller = new AbortController();
+  let seen: AbortSignal | undefined;
+  const hang: Transport = async request => { seen = request.signal; return new Promise(() => {}); };
+  setTimeout(() => caller.abort(), 5);
+  await assert.rejects(new OllamaCloudProvider(hang, { apiKey: "k" }).complete({ ...job, signal: caller.signal }), /timed out/);
+  assert.equal(seen?.aborted, true);
+
+  const during = new AbortController();
+  const limited = fakeTransport({ status: 429, body: {} }, ok);
+  setTimeout(() => during.abort(), 5);
+  await assert.rejects(new OllamaCloudProvider(limited, { apiKey: "k", retryDelaysMs: [30] }).complete({ ...job, signal: during.signal }), /HTTP 429/);
+  assert.equal(limited.calls.length, 1);
+});

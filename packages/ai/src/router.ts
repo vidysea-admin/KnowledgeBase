@@ -45,6 +45,22 @@ export function route(jobKind: string, config: Pick<RoutingConfig, "chains" | "p
   });
 }
 
+/** Runs one provider, cancelling it after `capMs` (its own retries included) so the chain can move on. */
+async function completeWithin(provider: Provider, job: Job, capMs: number): Promise<CompleteResult> {
+  const cap = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      provider.complete({ ...job, signal: job.signal ? AbortSignal.any([job.signal, cap.signal]) : cap.signal }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => { reject(new Error(`no reply within ${capMs} ms; trying the next provider`)); cap.abort(); }, capMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Tries each provider in the resolved chain in order; returns the first success. Every attempt
  * (success or failure) writes exactly one `jobs` ledger entry via `config.write` (C5, C7).
@@ -55,10 +71,13 @@ export async function complete(jobKind: string, job: Job, config: RoutingConfig)
   const providers = route(jobKind, config);
   const attempts: { provider: string; error: string }[] = [];
 
-  for (const provider of providers) {
+  for (const [index, provider] of providers.entries()) {
     if (job.signal?.aborted) break; // the caller gave up (e.g. a request deadline): never start another provider's call
     try {
-      const result = await provider.complete(job);
+      const hasNext = index < providers.length - 1;
+      const result = hasNext && job.failoverAfterMs !== undefined
+        ? await completeWithin(provider, job, job.failoverAfterMs)
+        : await provider.complete(job);
       await recordJob(
         {
           tenantId: config.tenantId,

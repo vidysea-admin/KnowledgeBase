@@ -215,3 +215,37 @@ test("an aborted job.signal stops the chain: no further provider is attempted af
   await assert.rejects(complete("k", { ...FIXTURE_JOB, signal: pre.signal }, { chains: { k: ["first", "second"] }, providers: { first, second }, write, tenantId: "t" }));
   assert.equal(secondCalled, false, "an already-aborted job attempts nobody");
 });
+
+test("failoverAfterMs aborts a slow provider, records it failed and moves to the next one, which is not capped", async () => {
+  let slowSignal: AbortSignal | undefined;
+  const slow: Provider = { ...succeedingProvider("slow"), complete: (job) => { slowSignal = job.signal; return new Promise(() => {}); } };
+  let nextSignal: AbortSignal | undefined;
+  const next: Provider = { ...succeedingProvider("next"), complete: async (job) => {
+    nextSignal = job.signal;
+    await new Promise((resolve) => setTimeout(resolve, 60)); // longer than the cap: the last provider must still finish
+    return okResult("next");
+  } };
+  const { write, calls } = recordingWrite();
+  const result = await complete("k", { ...FIXTURE_JOB, failoverAfterMs: 20 },
+    { chains: { k: ["slow", "next"] }, providers: { slow, next }, write, tenantId: "t" });
+  assert.equal(result.provider, "next");
+  assert.equal(slowSignal?.aborted, true, "the slow call is really cancelled");
+  assert.equal(nextSignal, undefined);
+  assert.deepEqual(calls.map((c) => [c.provider, c.status]), [["slow", "failed"], ["next", "done"]]);
+  assert.match(calls[0]!.error!, /no reply within 20 ms/);
+});
+
+test("failoverAfterMs leaves a quick provider alone, and a caller's abort still stops the whole chain", async () => {
+  const { write } = recordingWrite();
+  const quick = await complete("k", { ...FIXTURE_JOB, failoverAfterMs: 5_000 },
+    { chains: { k: ["a", "b"] }, providers: { a: succeedingProvider("a"), b: failingProvider("b") }, write, tenantId: "t" });
+  assert.equal(quick.provider, "a");
+  const caller = new AbortController();
+  const waits: Provider = { ...succeedingProvider("waits"), complete: (job) => new Promise((_, reject) => job.signal!.addEventListener("abort", () => reject(new Error("stopped")))) };
+  let nextCalls = 0;
+  const next: Provider = { ...succeedingProvider("next"), complete: async () => { nextCalls++; return okResult("next"); } };
+  setTimeout(() => caller.abort(), 5);
+  await assert.rejects(complete("k", { ...FIXTURE_JOB, failoverAfterMs: 5_000, signal: caller.signal },
+    { chains: { k: ["waits", "next"] }, providers: { waits, next }, write, tenantId: "t" }), AllProvidersFailedError);
+  assert.equal(nextCalls, 0);
+});

@@ -97,3 +97,11 @@ test("dropped sentences leave no text or source id in the returned answer", asyn
   assert.ok(!/A\.|C\.|src-A|src-C/.test(JSON.stringify(r)));
   assert.equal(r.text, "Sentence about B.");
 });
+
+test("only the grounding check is capped at 60 s before failover, and thinking is left on", async () => {
+  const jobs: Parameters<CompleteFn>[0][] = [];
+  const complete: CompleteFn = async (job) => { jobs.push(job); return job.kind === "ask.answer" ? result({ sentences: SENTENCES }) : result({ decisions: [dec(0, true, true)] }); };
+  await answer("q", strips, {}, complete, { boundedSources: sources });
+  assert.deepEqual(jobs.map((j) => [j.kind, j.failoverAfterMs]), [["ask.answer", undefined], ["ask.answer_grounding", 60_000]]);
+  assert.ok(jobs.every((j) => !("structured" in j)));
+});

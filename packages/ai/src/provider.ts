@@ -21,6 +21,8 @@ export interface Job {
   maxCost?: number;
   /** Optional cancellation: a caller whose deadline passed (e.g. /route step B) aborts the in-flight call; the router stops trying further providers. */
   signal?: AbortSignal;
+  /** Optional: the router cancels a provider that has not replied within this many ms and tries the next one. The last provider in the chain is never capped by it. */
+  failoverAfterMs?: number;
 }
 
 export interface Usage {

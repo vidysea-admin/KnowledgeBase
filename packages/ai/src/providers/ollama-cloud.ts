@@ -61,8 +61,9 @@ export class OllamaCloudProvider implements Provider {
     for (let attempt = 0; ; attempt++) {
       try { return await this.attempt(job); }
       catch (error) {
-        if (attempt >= delays.length || !(error instanceof Error) || !/^ollama cloud API error HTTP 429$/.test(error.message)) throw error;
+        if (job.signal?.aborted || attempt >= delays.length || !(error instanceof Error) || !/^ollama cloud API error HTTP 429$/.test(error.message)) throw error;
         await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+        if (job.signal?.aborted) throw error;
       }
     }
   }
@@ -79,9 +80,12 @@ export class OllamaCloudProvider implements Provider {
       "Return only JSON matching this requested format. This is output guidance, not a server-enforced schema: " + JSON.stringify(schema) });
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let stop: (() => void) | undefined;
     try {
       const timeout = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => { controller.abort(); reject(new Error("request timed out")); }, this.timeoutMs);
+        stop = () => { controller.abort(); reject(new Error("request timed out")); };
+        timer = setTimeout(stop, this.timeoutMs);
+        if (job.signal?.aborted) stop(); else job.signal?.addEventListener("abort", stop, { once: true });
       });
       const res = await Promise.race([this.transport({
         kind: "http", url: `${this.baseUrl}/api/chat`, method: "POST",
@@ -113,6 +117,7 @@ export class OllamaCloudProvider implements Provider {
       throw new Error("ollama cloud request failed or returned invalid content/usage");
     } finally {
       if (timer !== undefined) clearTimeout(timer);
+      if (stop) job.signal?.removeEventListener("abort", stop);
     }
   }
 
