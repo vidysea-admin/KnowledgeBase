@@ -88,12 +88,15 @@ export function buildRouting(): {
   const providers: Record<string, Provider> = {
     gemini: new GeminiProvider(realTransport, { apiKey: process.env.GEMINI_API_KEY ?? "" }),
     "gemini-flash-lite": new GeminiProvider(realTransport, { apiKey: process.env.GEMINI_API_KEY ?? "", model: "gemini-3.5-flash-lite", thinkingLevel: "minimal", name: "gemini-flash-lite" }), // D-207: /route step B (chain `route`)
+    "gemini-flash": new GeminiProvider(realTransport, { apiKey: process.env.GEMINI_API_KEY ?? "", model: "gemini-3.8-flash", thinkingLevel: "low", name: "gemini-flash" }), // text fallback behind Ollama Cloud
     "claude-code": new ClaudeCodeProvider(realTransport),
     ...createOllamaCloudProviders(realTransport, {
       apiKey: process.env.OLLAMA_API_KEY ?? "",
       baseUrl: process.env.OLLAMA_CLOUD_BASE_URL,
       primaryModel: process.env.OLLAMA_CLOUD_MODEL,
       verifierModel: process.env.OLLAMA_CLOUD_VERIFIER_MODEL,
+      // With Gemini behind it a rate-limited (429) model gets one short retry; without it the longer default waits are the only recovery.
+      ...(process.env.GEMINI_API_KEY ? { retryDelaysMs: [2000] } : {}),
     }),
   };
   // Speaker-segment-identity gate (Option A, phase 2, answered 2026-09-21): the speakers

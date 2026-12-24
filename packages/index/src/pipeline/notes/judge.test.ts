@@ -222,12 +222,12 @@ test("negative control: with a lax judge (everything same) some recorded attacks
 test("config/ai-routing.yaml has a note-judge route (verifier model first, not the generating model) and the other routes match the D-173 table", () => {
   const text = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..", "..", "config", "ai-routing.yaml"), "utf8");
   const chains = parseRoutingYaml(text);
-  assert.deepEqual(chains["note-judge"], ["ollama-cloud-verifier", "ollama-cloud"]);
+  assert.deepEqual(chains["note-judge"], ["ollama-cloud-verifier", "ollama-cloud", "gemini-flash-lite", "gemini-flash"]);
   assert.notEqual(chains["note-judge"]![0], chains.summarize![0], "the judge must not be the generating model first");
-  const cloud = ["ollama-cloud", "ollama-cloud-verifier"];
+  const cloud = ["ollama-cloud", "ollama-cloud-verifier", "gemini-flash", "gemini-flash-lite"];
   assert.deepEqual(Object.fromEntries(Object.entries(chains).filter(([k]) => k !== "note-judge")), {
     transcribe: ["gemini"], namemap: cloud, summarize: cloud, claims: cloud, decisions: cloud, speakers: ["ollama"], "tree-summary": cloud, topics: cloud,
-    evaluator: ["ollama-cloud-verifier", "ollama-cloud"], "output-verifier": ["ollama-cloud-verifier"], "output-generation": ["ollama-cloud"], answer: cloud, ask: cloud,
+    evaluator: ["ollama-cloud-verifier", "ollama-cloud", "gemini-flash-lite", "gemini-flash"], "output-verifier": ["ollama-cloud-verifier", "gemini-flash-lite"], "output-generation": ["ollama-cloud", "gemini-flash"], answer: cloud, ask: cloud,
     vision: ["ollama", "gemini"], route: ["gemini-flash-lite"],
   });
 });
