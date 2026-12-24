@@ -278,12 +278,12 @@ test("transcribe-time snapshot evidence re-hashes after detection and fails clos
 
 // Re-validation (validate-session.mjs) on the provided path must agree with transcribe time. Real ffprobe/ffmpeg on
 // synthetic audio; durationSec is NOT injected so the audio file itself is probed.
-async function providedValidation(segments, options = {}) {
+async function providedValidation(segments, { turns, ...options } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "silence-validate-")), sid = "silence-provided", dir = path.join(root, "data", "toc-migrated", sid);
   try {
     mkdirSync(dir, { recursive: true }); synthAudio(path.join(root, "provided.m4a"), segments);
     writeFileSync(path.join(dir, "source.json"), JSON.stringify({ _id: `${sid}-src`, tenantId: "tenant-a", title: "Provided", createdAt: "2026-11-27T00:00:00Z", captureMode: "provided", audioLevel: { silent: false }, audioPath: "provided.m4a" }));
-    writeTranscriptGeneration(dir, "tenant-a", sid, Array.from({ length: 59 }, (_, i) => ({ speakerRef: "spk:0", tStart: 181 + i * 12, tEnd: 192 + i * 12, text: `turn ${i} about visas` })));
+    writeTranscriptGeneration(dir, "tenant-a", sid, turns ?? Array.from({ length: 59 }, (_, i) => ({ speakerRef: "spk:0", tStart: 181 + i * 12, tEnd: 192 + i * 12, text: `turn ${i} about visas` })));
     return (await validateSession({ root, sessionId: sid, dryRun: true, env: {}, ...options })).report;
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
@@ -396,4 +396,11 @@ test("stored vs re-detected silence agree within the boundary tolerance and the 
   assert.equal(silenceIntervalsAgree(claimed.slice(0, 1), claimed), false);
   assert.equal(silenceIntervalsAgree([...claimed, t(800, 850)], claimed), false);
   assert.equal(silenceIntervalsAgree(null, claimed), false);
+});
+test("validation refuses provided recordings whose turns lie in silence, and --accept-partial does not override it", async () => {
+  const segments = [["silence", 780], ["tone", 120]], turns = [{ speakerRef: "s", tStart: 100, tEnd: 110, text: "invented" }, { speakerRef: "s", tStart: 780, tEnd: 900, text: "real" }];
+  for (const acceptPartial of [false, true]) {
+    const r = await providedValidation(segments, { turns, acceptPartial });
+    assert.equal(r.status, "failed"); assert.match(r.error, /inside confirmed-silent audio/);
+  }
 });

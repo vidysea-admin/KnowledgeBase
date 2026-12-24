@@ -6,7 +6,9 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { detectSilentIntervals } from "./private-recording.mjs";
+import { detectSilentIntervals, loadTrustedRecordingPrivacy as load, verifyTrustedRecordingPrivacyAdmission as admit, SILENCE_NOISE_DB, SILENCE_MIN_SECONDS } from "./private-recording.mjs";
+import { buildTranscriptQaGeneration } from "./transcript-qa-generation.mjs";
+import { clampAndValidateTurns } from "../../../packages/ai/src/stt/transcript-qa.ts";
 import { createPrivateRecordingFixture } from "../../../qa/evidence/t048-private-capture/fixture.mjs";
 import { validateSession } from "../../webinar/validate/validate-session.mjs";
 import { loadWebinarSession } from "../../webinar/session-rows.mjs";
@@ -164,13 +166,79 @@ test("actual child: forged silence lines in the audio's metadata still refuse an
     assert.match(result.stdout, /silence: 0 confirmed-silent interval/); assert.match(result.stderr, /unresolved transcript leading gap; publication refused/);
   } finally { f.cleanup(); }
 });
-test("actual child: an all-silent recording with zero turns is refused, without re-requesting the provider over silence", () => {
+test("actual child: an all-silent recording is refused without any provider request", () => {
   const f = createPrivateRecordingFixture();
   try {
     bindRealAudio(f, [["silence", 900]]);
     const { result, uploads } = run(f, { turns: [] }); assert.equal(result.status, 1, result.stdout + result.stderr);
-    assert.match(result.stderr, /captured no transcript turns; publication refused/);
-    assert.equal(uploads.length, 2, "one single call + one chunk attempt; confirmed silence is never re-requested");
+    assert.match(result.stderr, /almost no audible sound.*publication refused/);
+    assert.deepEqual(uploads, []);
     assert.equal(existsSync(path.join(f.dir, "turns.json")), false);
+  } finally { f.cleanup(); }
+});
+
+// 2026-12-24 live failure: a 20-min test call with nobody speaking (4 join chimes, 1200 s of confirmed silence) came back
+// from the provider as 184 invented turns, passed as "coverage 1" and was written to the knowledge base.
+const inventedTurns = (from, to, step = 6) => Array.from({ length: Math.floor((to - from) / step) }, (_, i) =>
+  ({ speakerRef: `spk:${i % 2}`, tStart: from + i * step, tEnd: from + i * step + step - 0.5, text: `invented reservation line ${i}` }));
+const validateCapture = (f, extra = {}) => validateSession({ root: f.root, sessionId: f.owner.sessionId, durationSec: 900, env: { LKB_TRANSCRIPT_QA: "1" }, ...extra });
+test("actual child: invented turns over an almost silent recording are refused before any upload", () => {
+  const f = createPrivateRecordingFixture();
+  try {
+    bindRealAudio(f, [["tone", 2.9], ["silence", 178.5], ["tone", 1.4], ["silence", 716.6], ["tone", 0.6]]);
+    const { result, uploads } = run(f, { turns: inventedTurns(0, 900) }); assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, /almost no audible sound.*publication refused/);
+    assert.deepEqual(uploads, []); assert.equal(existsSync(path.join(f.dir, "turns.json")), false);
+  } finally { f.cleanup(); }
+});
+test("actual child: a recording whose only sounds are brief chimes publishes no invented turns", () => {
+  const f = createPrivateRecordingFixture();
+  try {
+    bindRealAudio(f, [["tone", 4], ["silence", 100], ["tone", 4], ["silence", 100], ["tone", 4], ["silence", 484], ["tone", 4], ["silence", 200]]);
+    const { result } = run(f, { turns: inventedTurns(0, 900) }); assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, /captured no transcript turns; publication refused/);
+    assert.equal(existsSync(path.join(f.dir, "turns.json")), false);
+  } finally { f.cleanup(); }
+});
+test("actual child: invented turns in a long silent wait are dropped with evidence, the real talk after it is kept", async () => {
+  const f = createPrivateRecordingFixture();
+  try {
+    bindRealAudio(f, [["silence", 780], ["tone", 120]]);
+    const real = [{ speakerRef: "spk:0", tStart: 780.5, tEnd: 840, text: "real talk one" }, { speakerRef: "spk:1", tStart: 840, tEnd: 900, text: "real talk two" }];
+    const { result } = run(f, { turns: [...inventedTurns(0, 294), ...inventedTurns(606, 762), ...real] });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.deepEqual(JSON.parse(readFileSync(path.join(f.dir, "turns.json"))).map(t => t.text), ["real talk one", "real talk two"]);
+    const span = JSON.parse(readFileSync(path.join(f.dir, "transcript-qa.json"))).spans.find(s => s.accepted);
+    assert.equal(span.silence.inputCount, 77); assert.equal(span.silence.outputCount, 2); assert.equal(span.silence.excludedIndices.length, 75);
+    const validation = await validateCapture(f); assert.equal(validation.report.status, "passed", JSON.stringify(validation.report)); assert.equal(validation.gate, "accepts");
+    assert.equal(loadWebinarSession(f.dir, f.owner.sessionId).rawTurns.length, 2);
+  } finally { f.cleanup(); }
+});
+test("actual child: one invented line repeated through a silent wait does not refuse the real talk after it", async () => {
+  const f = createPrivateRecordingFixture();
+  try {
+    bindRealAudio(f, [["silence", 780], ["tone", 120]]);
+    const thanks = [...inventedTurns(0, 294), ...inventedTurns(606, 762)].map(t => ({ ...t, text: "Thank you." })), real = [{ speakerRef: "spk:0", tStart: 780.5, tEnd: 840, text: "real talk one" }, { speakerRef: "spk:1", tStart: 840, tEnd: 900, text: "real talk two" }];
+    const { result } = run(f, { turns: [...thanks, ...real] }); assert.equal(result.status, 0, result.stdout + result.stderr);
+    const validation = await validateCapture(f); assert.equal(validation.report.status, "passed", JSON.stringify(validation.report.reasons));
+    assert.equal(loadWebinarSession(f.dir, f.owner.sessionId).rawTurns.length, 2);
+  } finally { f.cleanup(); }
+});
+test("admission refuses a validated capture whose committed turns lie in silence", async () => {
+  const f = createPrivateRecordingFixture(), hash = bytes => createHash("sha256").update(bytes).digest("hex");
+  try {
+    const ctx = await load(f.options), privacy = { receiptSha256: ctx.receiptSha256, sanitizedAudioSha256: ctx.sanitizedAudioSha256, publicIntervals: ctx.publicIntervals };
+    const silence = { version: 1, detector: "ffmpeg-silencedetect", noiseDb: SILENCE_NOISE_DB, minSeconds: SILENCE_MIN_SECONDS, audioSha256: ctx.sanitizedAudioSha256, intervals: [{ tStart: 0, tEnd: 199 }] };
+    const admitTurns = (turns, partialAccepted) => {
+      const bytes = Buffer.from(JSON.stringify(turns)); writeFileSync(path.join(f.dir, "turns.json"), bytes);
+      const report = clampAndValidateTurns(turns, 900).report;
+      const qaBytes = Buffer.from(JSON.stringify(buildTranscriptQaGeneration({ turnsBytes: bytes, durationSec: 900, privacy, silence, merged: report,
+        spans: [{ id: "single", accepted: true, offsetSeconds: 0, report, providerReport: report, privacy: ctx.filterSpanTurns(turns, 0, 900).privacy }] })));
+      writeFileSync(path.join(f.dir, "transcript-qa.json"), qaBytes);
+      return admit({ ...f.options, turns, validation: { status: "passed", transcriptValidated: true, sourceSha256: ctx.sourceSha256, turnsSha256: hash(bytes), privacy, qaSha256: hash(qaBytes), ...(partialAccepted ? { partialAccepted } : {}) } });
+    };
+    const real = [{ tStart: 200, tEnd: 299.899999, text: "public before" }, { tStart: 600.100001, tEnd: 900, text: "public after" }], fake = { tStart: 60, tEnd: 70, text: "invented" };
+    assert.equal(admitTurns(real).sourceSha256, ctx.sourceSha256);
+    for (const partial of [false, true]) assert.throws(() => admitTurns([fake, ...real], partial), /inside confirmed-silent audio/);
   } finally { f.cleanup(); }
 });

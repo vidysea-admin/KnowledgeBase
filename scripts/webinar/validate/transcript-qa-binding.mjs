@@ -1,5 +1,5 @@
 /** Validate generation-bound QA against one frozen transcript snapshot and probed audio duration. */
-import { assertQaGenerationShape, qaReportFailureReasons, transcriptBytesSha256 } from "../../lib/transcription/transcript-qa-generation.mjs";
+import { assertQaGenerationShape, qaReportFailureReasons, providerFailureReasons, transcriptBytesSha256 } from "../../lib/transcription/transcript-qa-generation.mjs";
 
 export function evaluateTranscriptQaGeneration({ proof, turnsBytes, turns, durationSec, clamp, privacy = null }) {
   const reasons = [];
@@ -16,7 +16,7 @@ export function evaluateTranscriptQaGeneration({ proof, turnsBytes, turns, durat
   const selected = proof.spans.filter(span => span.accepted);
   for (const span of selected) {
     reasons.push(...qaReportFailureReasons(span.report, `QA accepted span ${span.id}`));
-    if (span.providerReport) reasons.push(...qaReportFailureReasons(span.providerReport, `QA accepted provider ${span.id}`));
+    if (span.providerReport) reasons.push(...providerFailureReasons(span, `QA accepted provider ${span.id}`));
   }
   // The clamp snaps floating-point overshoot within its tolerance without counting a clamp.
   // Admission checks the original committed timestamps, so even that uncounted overshoot refuses.
