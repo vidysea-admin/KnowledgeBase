@@ -45,7 +45,9 @@ test("parity: gemini and claude-code adapters produce the same CompleteResult sh
   const geminiResult = await gemini.complete(FIXTURE_JOB);
   const claudeResult = await claudeCode.complete(FIXTURE_JOB);
 
-  assert.deepEqual(shapeKeys(geminiResult), shapeKeys(claudeResult), "same top-level keys");
+  // Contract amendment 2026-10-15: a provider that knows no price says so (costStatus) instead of sending costUsd.
+  const withoutCost = (r: CompleteResult) => shapeKeys(r).filter((key) => key !== "costUsd" && key !== "costStatus");
+  assert.deepEqual(withoutCost(geminiResult), withoutCost(claudeResult), "same top-level keys apart from cost");
   assert.deepEqual(Object.keys(geminiResult.usage).sort(), Object.keys(claudeResult.usage).sort());
 
   for (const result of [geminiResult, claudeResult]) {
@@ -54,7 +56,7 @@ test("parity: gemini and claude-code adapters produce the same CompleteResult sh
     assert.equal(typeof result.usage.outputTokens, "number");
     assert.equal(typeof result.provider, "string");
     assert.equal(typeof result.model, "string");
-    assert.equal(typeof result.costUsd, "number");
+    assert.ok(typeof result.costUsd === "number" || result.costStatus === "unknown");
   }
 
   assert.equal(geminiResult.text, "hello from gemini");

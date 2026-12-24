@@ -315,3 +315,17 @@ test("gemini: job.signal is handed to the transport so an aborted /route step B 
   assert.equal(t.calls[0]!.signal, ctl.signal);
   assert.ok((await p.listModels()).some((m) => m.id === "gemini-3.5-flash-lite"));
 });
+
+test("gemini: a 200 with no text (blocked or cut off) is a failure, so the router tries the next provider", async () => {
+  for (const body of [{ candidates: [{ finishReason: "SAFETY" }] }, { candidates: [{ content: { parts: [{ text: " \n" }] }, finishReason: "MAX_TOKENS" }] }, {}])
+    await assert.rejects(new GeminiProvider(fakeTransport({ status: 200, body }), { apiKey: "k" }).complete(FIXTURE_JOB), /gemini returned no text/);
+});
+
+test("gemini: cost is reported as unknown, never as a free $0; an API error never carries the response body", async () => {
+  const ok = await new GeminiProvider(fakeTransport({ status: 200, body: { candidates: [{ content: { parts: [{ text: "x" }] } }] } }), { apiKey: "k" }).complete(FIXTURE_JOB);
+  assert.equal(ok.costUsd, undefined); assert.equal(ok.costStatus, "unknown");
+  const echo = fakeTransport({ status: 400, body: { error: { status: "INVALID_ARGUMENT", message: "PRIVATE_SENTINEL" } } });
+  await assert.rejects(new GeminiProvider(echo, { apiKey: "k" }).complete(FIXTURE_JOB), (e: Error) => e.message === "gemini API error 400 INVALID_ARGUMENT");
+  const html = fakeTransport({ status: 502, body: "<html>PRIVATE_SENTINEL</html>" });
+  await assert.rejects(new GeminiProvider(html, { apiKey: "k" }).complete(FIXTURE_JOB), (e: Error) => e.message === "gemini API error 502");
+});

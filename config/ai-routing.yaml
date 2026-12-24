@@ -1,19 +1,21 @@
 # D-173: Cloud-first text tasks; vectorless RAG has no active embedding chain.
+# Gemini Flash and Flash-Lite answer only when both Ollama Cloud models fail (owner, 2026-12-24: Ollama subscription lapsed).
+# Checking kinds try the other model first; only output-generation/output-verifier are guaranteed never to share a model.
 # Local speaker identity stays on its independently approved deterministic local route.
 transcribe: [gemini]
-namemap: [ollama-cloud, ollama-cloud-verifier]
-summarize: [ollama-cloud, ollama-cloud-verifier]
-claims: [ollama-cloud, ollama-cloud-verifier]
-decisions: [ollama-cloud, ollama-cloud-verifier]
+namemap: [ollama-cloud, ollama-cloud-verifier, gemini-flash, gemini-flash-lite]
+summarize: [ollama-cloud, ollama-cloud-verifier, gemini-flash, gemini-flash-lite]
+claims: [ollama-cloud, ollama-cloud-verifier, gemini-flash, gemini-flash-lite]
+decisions: [ollama-cloud, ollama-cloud-verifier, gemini-flash, gemini-flash-lite]
 speakers: [ollama]
-tree-summary: [ollama-cloud, ollama-cloud-verifier]
-topics: [ollama-cloud, ollama-cloud-verifier]
-evaluator: [ollama-cloud-verifier, ollama-cloud]
-output-verifier: [ollama-cloud-verifier]
-output-generation: [ollama-cloud]
-answer: [ollama-cloud, ollama-cloud-verifier]
-ask: [ollama-cloud, ollama-cloud-verifier]
-note-judge: [ollama-cloud-verifier, ollama-cloud]
+tree-summary: [ollama-cloud, ollama-cloud-verifier, gemini-flash, gemini-flash-lite]
+topics: [ollama-cloud, ollama-cloud-verifier, gemini-flash, gemini-flash-lite]
+evaluator: [ollama-cloud-verifier, ollama-cloud, gemini-flash-lite, gemini-flash]
+output-verifier: [ollama-cloud-verifier, gemini-flash-lite]
+output-generation: [ollama-cloud, gemini-flash]
+answer: [ollama-cloud, ollama-cloud-verifier, gemini-flash, gemini-flash-lite]
+ask: [ollama-cloud, ollama-cloud-verifier, gemini-flash, gemini-flash-lite]
+note-judge: [ollama-cloud-verifier, ollama-cloud, gemini-flash-lite, gemini-flash]
 # Vision remains on the existing capability-specific path; cloud text models are not STT.
 vision: [ollama, gemini]
 # D-207 item 3: /route step B (one bounded node-selection round, 1.2 s budget, falls back to step A). gemini-3.5-flash-lite with

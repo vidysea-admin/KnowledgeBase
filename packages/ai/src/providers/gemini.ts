@@ -13,6 +13,7 @@ export const GEMINI_MODELS: ModelInfo[] = [
   { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash" },
   { id: "gemini-2.5-flash-lite", label: "Gemini 2.5 Flash-Lite" },
   { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite" },
+  { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash" },
 ];
 
 const DEFAULT_MODEL = "gemini-2.5-flash";
@@ -77,14 +78,17 @@ export class GeminiProvider implements Provider {
     if (res.status < 200 || res.status >= 300) {
       const quota = detectGeminiFreeTier(res.status, res.body, `gemini API error ${res.status}`);
       if (quota) throw quota;
-      throw new Error(`gemini API error ${res.status}: ${JSON.stringify(res.body)}`);
+      // Status words only: the body can echo source text, and this message is stored in the jobs ledger.
+      const code = (res.body as { error?: { status?: unknown } } | null)?.error?.status;
+      throw new Error(`gemini API error ${res.status}${typeof code === "string" && /^[A-Z_]{1,40}$/.test(code) ? ` ${code}` : ""}`);
     }
 
     const body = res.body as {
-      candidates?: { content?: { parts?: { text?: string }[] } }[];
+      candidates?: { content?: { parts?: { text?: string }[] }; finishReason?: string }[];
       usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
     };
     const text = (body.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? "").join("");
+    if (!text.trim()) throw new Error(`gemini returned no text (${body.candidates?.[0]?.finishReason ?? "no candidate"})`);
 
     return {
       text,
@@ -94,7 +98,7 @@ export class GeminiProvider implements Provider {
       },
       provider: this.name,
       model,
-      costUsd: 0,
+      costStatus: "unknown",
     };
   }
 

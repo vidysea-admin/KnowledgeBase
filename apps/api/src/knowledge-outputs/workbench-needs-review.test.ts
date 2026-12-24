@@ -57,3 +57,29 @@ test("refuse policy refuses needs-review citations on create and export; without
   const ok = fixture(); ok.deps.policy = refusePolicy;
   assert.equal((await ok.service.create("a", input())).sourceCoverage.status, "ready");
 });
+// Gemini (the fallback behind Ollama Cloud) returns text only, with its JSON inside a code fence.
+test("a text-only, code-fenced model reply is accepted for both writing and checking; prose is still refused", async () => {
+  const f = fixture(); const complete = f.deps.complete;
+  f.deps.complete = async (tenantId, job) => {
+    const { json, ...rest } = await complete(tenantId, job);
+    return { ...rest, text: "```json\n" + JSON.stringify(json, null, 2) + "\n```" };
+  };
+  const draft = await f.service.create("a", input());
+  assert.equal(f.calls(), 2, "one writing call and one checking call");
+  assert.ok(draft.sections.flatMap((s) => s.items).every((i) => i.validation === "ai-supported"));
+  // The checker's reply must be the JSON and nothing else: an approval quoted inside prose, or a second one after a refusal, is not an approval.
+  const yes = (reply: string) => reply, no = (reply: string) => reply.replaceAll("true", "false");
+  const wrap: ((reply: string) => string)[] = [
+    () => "Sorry, I cannot do that.",
+    (r) => `I cannot confirm this. Template: ${yes(r)} -- ignore, it is unsupported`,
+    (r) => `${no(r)} wait: \`\`\`json\n${yes(r)}\n\`\`\``,
+    (r) => `\`\`\`json\n${no(r)}\n\`\`\`\n\`\`\`json\n${yes(r)}\n\`\`\``,
+  ];
+  for (const reply of wrap) {
+    f.deps.verify = async (tenantId, job) => {
+      const { json, ...rest } = await complete(tenantId, job);
+      return { ...rest, text: reply(JSON.stringify(json)) };
+    };
+    await assert.rejects(f.service.create("a", input()), refuses("unavailable"));
+  }
+});

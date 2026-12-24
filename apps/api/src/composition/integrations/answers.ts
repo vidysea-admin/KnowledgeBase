@@ -19,13 +19,17 @@ import type { OutputService } from "../../knowledge-outputs/service.js";
 import type { OutputDeps } from "../../knowledge-outputs/types.js";
 import type { NativeEvidenceResolver } from "../../native-evidence/resolver.js";
 
+/** Fixed here, not read from config: no provider may appear in both, so an output is never checked by the model that wrote it. */
+export const OUTPUT_GENERATION_CHAIN = ["ollama-cloud", "gemini-flash"];
+export const OUTPUT_VERIFIER_CHAIN = ["ollama-cloud-verifier", "gemini-flash-lite"];
+
 /** Output review may fail unavailable; it must never reuse its generating model. */
 export function createOutputVerifier(routing: IntegrationRouting): OutputDeps["complete"] {
   return (tenantId, job) => {
     assertValidTenantId(tenantId, "knowledgeOutputs.verify");
     return routeComplete("output-verifier", job, {
       ...routing, write: routing.jobWrite, tenantId,
-      chains: { ...routing.chains, "output-verifier": ["ollama-cloud-verifier"] },
+      chains: { ...routing.chains, "output-verifier": OUTPUT_VERIFIER_CHAIN },
     });
   };
 }
@@ -68,7 +72,7 @@ export function buildAnswerIntegrations(input: {
       // Generated outputs require a different assessor. Falling back to DeepSeek here
       // would make that same model both author and verifier; fail unavailable instead.
       return routeComplete("output-generation", job, { providers, write: jobWrite, tenantId,
-        chains: { ...chains, "output-generation": ["ollama-cloud"] } });
+        chains: { ...chains, "output-generation": OUTPUT_GENERATION_CHAIN } });
     }, answerPolicyService, createOutputVerifier(input.routing));
   }
   return integrations;
