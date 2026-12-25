@@ -447,8 +447,34 @@ test('D-261: a plain-mail direct join link is scheduled in attendance mode all',
   const row = out.toSchedule[0];
   assert.equal(row.source, 'gmail'); assert.equal(row.sourceId, 'mail-1'); assert.equal(row.meetingUrl, ZOOM);
   assert.equal(row.startTime, START); assert.equal(row.endTime, END); assert.equal(row.sender, 'no-reply@zoom.us');
-  for (const url of ['https://meet.google.com/abc-defg-hij', 'https://zoom.us/j/81234567890?pwd=x', 'https://teams.microsoft.com/l/meetup-join/19%3ameeting'])
+  for (const url of ['https://meet.google.com/abc-defg-hij', 'https://zoom.us/j/81234567890?pwd=x', 'https://teams.microsoft.com/l/meetup-join/19%3ameeting', 'https://teams.microsoft.com/meet/424990000000001?p=x'])
     assert.equal(pickMail([mail({meetingUrl: url})]).toSchedule.length, 1, url);
+});
+
+test('a mail that states only a start gets the default length, and is past once that is over', () => {
+  const [row] = pickMail([mail({endTime: undefined})]).toSchedule;
+  assert.equal(Date.parse(row.endTime) - Date.parse(START), 90 * 60000);
+  assert.equal(pickMail([mail({endTime: undefined, startTime: new Date(Date.parse(NOW) - 91 * 60000).toISOString()})]).toSchedule.length, 0);
+});
+
+test('a calendar copy refused only for where its link was written yields to the authenticated mail; a declined one does not', () => {
+  const event = {id: 'e1', title: 'Call', startTime: START, endTime: END, meetingUrl: ZOOM, meetingUrlSource: 'description', organizer: 'host@example.test'};
+  const pick = (approval, candidate) => selectVerifiedCalendarMeetings(mailInput([candidate], {calendarEvents: [event]}), () => ({approval}));
+  const taken = pick('unanswered', mail({}));
+  assert.deepEqual(taken.toSchedule.map(row => row.source), ['gmail']); assert.deepEqual(taken.skipped, []);
+  assert.equal(pick('rejected', mail({})).toSchedule.length, 0);
+  const unproven = pick('accepted', mail({senderAuthenticated: false}));
+  assert.equal(unproven.toSchedule.length, 0); assert.deepEqual(unproven.skipped.map(row => row.reason), ['unverified-link-source']);
+});
+
+test('Teams: the /meet/ link in a mail and the thread link in the calendar are one meeting when they start together', () => {
+  const thread = 'https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0', short = 'https://teams.microsoft.com/meet/424990000000001?p=x';
+  const event = {id: 'e1', title: 'Call', startTime: START, endTime: END, meetingUrl: thread, meetingUrlSource: 'conference', organizer: 'host@example.test'};
+  const pick = (approval, change = {}) => selectVerifiedCalendarMeetings(mailInput([mail({meetingUrl: short})], {calendarEvents: [{...event, ...change}]}), () => ({approval})).toSchedule.map(row => row.source);
+  for (const approval of ['rejected', 'cancelled', 'office-internal', 'needs-review']) assert.deepEqual(pick(approval), [], approval);
+  assert.deepEqual(pick('accepted'), ['calendar']);
+  assert.deepEqual(pick('rejected', {startTime: new Date(Date.parse(START) + 3600000).toISOString(), endTime: new Date(Date.parse(END) + 3600000).toISOString()}), ['gmail']);
+  assert.equal(pickMail([mail({id: 'm1', meetingUrl: short}), mail({id: 'm2', meetingUrl: thread})]).toSchedule.length, 1);
 });
 
 test('D-261: mail links are never scheduled outside attendance mode all', () => {
@@ -462,7 +488,7 @@ for (const [name, change] of [
   ['registration page', {meetingUrl: 'https://zoom.us/webinar/register/WN_abc'}], ['zoho link', {meetingUrl: 'https://meeting.zoho.com/meeting/register?sessionId=1'}],
   ['look-alike host', {meetingUrl: 'https://meet.google.com.evil.test/abc-defg-hij'}], ['look-alike zoom', {meetingUrl: 'https://zoom.us.evil.test/j/81234567890'}],
   ['http scheme', {meetingUrl: 'http://meet.google.com/abc-defg-hij'}], ['userinfo', {meetingUrl: 'https://u:p@meet.google.com/abc-defg-hij'}],
-  ['no link', {meetingUrl: undefined}], ['no end time', {endTime: undefined}], ['end before start', {endTime: START, startTime: END}],
+  ['no link', {meetingUrl: undefined}], ['unreadable end time', {endTime: 'later'}], ['end before start', {endTime: START, startTime: END}],
   ['past', {startTime: new Date(Date.parse(NOW) - 7200000).toISOString(), endTime: new Date(Date.parse(NOW) - 3600000).toISOString()}],
 ]) test(`D-261: mail link refused (silently: no alert row) when ${name}`, () => {
   const out = pickMail([mail(change)]);

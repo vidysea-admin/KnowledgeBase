@@ -205,9 +205,9 @@ test("Gmail refuses inconsistent decoded evidence sizes, invalid text and unreso
   for (const part of [{mimeType: "text/plain", body: {data: encode("tail"), size: 100}}, {mimeType: "text/plain", body: {data: Buffer.from([255]).toString("base64url")}},
     {mimeType: "text/plain", body: {data: encode("Date: October 16, 2099 Time: unknown")}}, {mimeType: "text/plain", body: {attachmentId: "body", size: 100}}]) {
     let summary: any;
-    await assert.rejects(scanGmailForMeetingCandidates(10, async args => JSON.stringify(args.includes("list") ? {messages: [{id: "bounded"}]} : args.includes("attachments") ? {data: encode("tail")} :
-      {id: "bounded", payload: {headers: [{name: "From", value: "host@external.org"}], mimeType: "multipart/mixed", parts: [first, part]}}), {onSummary: value => {summary = value;}}), /^Error: Gmail discovery unavailable$/);
-    assert.equal(summary.complete, false); assert.equal(summary.incompleteMessages, 1); assert.equal(summary.candidates, 0);
+    const rows = await scanGmailForMeetingCandidates(10, async args => JSON.stringify(args.includes("list") ? {messages: [{id: "bounded"}]} : args.includes("attachments") ? {data: encode("tail")} :
+      {id: "bounded", payload: {headers: [{name: "From", value: "host@external.org"}], mimeType: "multipart/mixed", parts: [first, part]}}), {onSummary: value => {summary = value;}});
+    assert.deepEqual(rows, []); assert.equal(summary.complete, true); assert.equal(summary.incompleteMessages, 1); assert.equal(summary.candidates, 0);
   }
   for (const parts of [[first, {...first, body: {data: encode("Webinar invitation Date: October 16, 2099 Time: 10 AM UTC https://meet.google.com/abc-defg-hij")}}], [first, first]]) {
     const [row] = await scanGmailForMeetingCandidates(10, async args => JSON.stringify(args.includes("list") ? {messages: [{id: "bounded"}]} :

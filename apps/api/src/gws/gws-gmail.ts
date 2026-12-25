@@ -2,9 +2,9 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { assessSender, type GmailScanSummary } from "@lkb/core";
-import { supportedMeetingUrl, extractSessionDateTime, type SessionTimeProvenance } from "./public-webinars.js";
+import { supportedMeetingUrl, extractSessionDateTime, stripHtml, type SessionTimeProvenance } from "./public-webinars.js";
 export { extractSessionDateTime, type SessionTimeProvenance } from "./public-webinars.js";
-import { candidateUrls, MAX_CANDIDATES, MAX_SCAN_CHARS, recognise, resolveEventMeetingLink } from "../join-rules/calendar-link-extract.js";
+import { candidateUrls, MAX_CANDIDATES, MAX_SCAN_CHARS, readInvites, recognise, resolveEventMeetingLink } from "../join-rules/calendar-link-extract.js";
 import { youtubeVideoId } from "../join-rules/youtube-live-extract.js";
 export interface GmailMeetingCandidate {
   messageId: string; receivedAt?: string; // Actual provider receipt; no Date-header or scan-time fallback.
@@ -28,7 +28,7 @@ interface GwsMessageListResponse {
 }
 interface GwsMessageHeader { name: string; value: string; }
 interface GwsMessagePart {
-  mimeType?: string;
+  mimeType?: string; filename?: string;
   body?: { data?: string; attachmentId?: string; size?: number };
   parts?: GwsMessagePart[];
 }
@@ -49,6 +49,9 @@ const RECORDING_URL_RE =
 const REGISTER_URL_RE = /https?:\/\/[^\s"'<>]*(?:register|registrant|webinar\/register)[^\s"'<>]*/i;
 const DIRECT_JOIN_RE =
   /https?:\/\/[^\s"'<>]*(?:zoom\.us\/j\/|zoom\.us\/w\/|meet\.google\.com\/[a-z0-9-]+|teams\.microsoft\.com\/l\/meetup-join)[^\s"'<>]*/i;
+/** A register button is often only a mail-tracker link, so the wording is the evidence. */
+const REGISTER_WORDS_RE = /\b(?:save (?:my|your) spot|register (?:anyway|now|here|today)|reserve (?:my|your) (?:spot|seat))\b/i;
+const CALENDAR_MIME = new Set(["text/calendar", "application/ics"]);
 const RECORDING_HINT_RE = /\b(recording|recap|watch again|shared a recording)\b/i;
 function parseGwsJson(stdout: string): unknown {
   const lines = stdout.split("\n");
@@ -82,29 +85,15 @@ function findPart(part: GwsMessagePart | undefined): GwsMessagePart[] {
       (item.body !== undefined && (!item.body || typeof item.body !== "object" || Array.isArray(item.body))) ||
       (item.mimeType !== undefined && typeof item.mimeType !== "string")) throw new Error("Gmail MIME acquisition incomplete");
     if (item.body?.size !== undefined && (!Number.isSafeInteger(item.body.size) || item.body.size < 0 || item.body.size > MAX_SCAN_CHARS * 10 || item.body.data !== undefined && Buffer.byteLength(base64UrlDecode(item.body.data)) !== item.body.size)) throw new Error("Gmail body size unresolved");
-    const mime = item.mimeType?.split(";")[0]!.trim().toLowerCase();
-    if (mime === "text/plain" || mime === "text/html" || !mime && item.body) {
+    const mime = typeof item.filename === "string" && /\.ics$/i.test(item.filename) ? "text/calendar" : item.mimeType?.split(";")[0]!.trim().toLowerCase();
+    if (mime === "text/plain" || mime === "text/html" || CALENDAR_MIME.has(mime ?? "") || !mime && item.body) {
       if (item.body?.data !== undefined) { bytes += Buffer.byteLength(base64UrlDecode(item.body.data)); if (bytes > MAX_SCAN_CHARS * 10) throw new Error("Gmail content acquisition incomplete"); }
       found.push({...item, mimeType: mime});
-    } else if (item.body?.data || item.body?.attachmentId || mime === "text/calendar") throw new Error("Gmail unsupported attachment evidence");
+    } // Images, PDFs and other files carry no join evidence: they are left out, not a reason to drop the mail.
     for (const child of item.parts ?? []) visit(child, depth + 1);
   };
   if (part) visit(part, 0);
   return found;
-}
-function stripHtml(html: string): string {
-  return html
-    .replace(/<style[\s\S]*?<\/style>/gi, "")
-    .replace(/<script[\s\S]*?<\/script>/gi, "")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/p>/gi, "\n")
-    .replace(/<[^>]+>/g, "")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&#39;/g, "'")
-    .replace(/&quot;/gi, '"');
 }
 /** All relevant inline text, including HTML alternatives; unresolved evidence fails closed. */
 export function decodeGmailBody(payload: GwsMessagePart | undefined): string {
@@ -134,25 +123,30 @@ export function classifyMeetingKind(opts: {
 export function isRegistrationOnly(bodyText: string): boolean {
   return REGISTER_URL_RE.test(bodyText) && ![...bodyText.matchAll(new RegExp(DIRECT_JOIN_RE.source, "gi"))].some(match => recognise(match[0])?.kind === "join");
 }
-async function fetchOne(messageId: string, run = runGws, onFetched = () => {}, ownDomains: readonly string[] = []): Promise<GmailMeetingCandidate | null | "excludedInternal" | "excludedNonMeeting"> {
+async function fetchOne(messageId: string, run = runGws, onFetched = () => {}, ownDomains: readonly string[] = []): Promise<GmailMeetingCandidate | null | "excludedInternal" | "excludedNonMeeting" | "incompleteMessages"> {
   const params = JSON.stringify({ userId: "me", id: messageId, format: "full" });
   const stdout = await run(["gmail", "users", "messages", "get", "--params", params, "--format", "json"]);
   onFetched();
   const msg = parseGwsJson(stdout) as GwsMessageFull;
   if (!msg || typeof msg !== "object" || Array.isArray(msg) || "error" in msg || msg.id !== messageId ||
       !msg.payload || typeof msg.payload !== "object" || Array.isArray(msg.payload) ||
-      !Array.isArray(msg.payload.headers) || msg.payload.headers.some(h => !h || typeof h.name !== "string" || typeof h.value !== "string")) throw new Error("Invalid Gmail message");
+      !Array.isArray(msg.payload.headers) || msg.payload.headers.some(h => !h || typeof h.name !== "string" || typeof h.value !== "string") ||
+      msg.snippet !== undefined && typeof msg.snippet !== "string" || msg.threadId !== undefined && (typeof msg.threadId !== "string" || !/^[A-Za-z0-9_-]{1,256}$/.test(msg.threadId))) throw new Error("Invalid Gmail message");
   const headers = msg.payload?.headers;
   const sender = assessSender(headers); // ISS-322/CAPTURE-003: strict From + Authentication-Results verdict
   if (!sender) return null;
   if (ownDomains.some(domain => sender.senderDomain === domain || sender.senderDomain.endsWith("." + domain))) return "excludedInternal";
   const subject = header(headers, "Subject") || "(no subject)";
-  let parts: GwsMessagePart[];
-  try { parts = findPart(msg.payload); } catch (error) {
-    if (!(error instanceof Error) || error.message !== "Gmail unsupported attachment evidence") throw error;
-    if (!/\b(?:invit(?:ation|ed|e)|webinar|seminar|webcast|educator dialogues|in[- ]focus|workshop|conference|meeting|session)\b/i.test(subject) || /\b(?:newsletter|digest|roundup|recording|recap|product update)\b/i.test(subject)) return "excludedNonMeeting";
-    return {messageId: msg.id, subject, ...sender, kind: "upcoming", evidenceIssue: "unsupported-attachment"};
+  // A provider failure fails the scan; a mail whose own content cannot be read costs only that mail.
+  let providerError: unknown;
+  try { return await readMail(msg, msg.payload, subject, sender, args => run(args).then(out => { parseGwsJson(out); return out; }).catch(error => { providerError = error ?? new Error("Gmail provider failed"); throw error; })); } catch {
+    if (providerError) throw providerError;
+    if (!/\b(?:invit(?:ation|ed|e)|webinar|seminar|webcast|educator dialogues|in[- ]focus|workshop|conference|meeting|session)\b/i.test(subject) || /\b(?:newsletter|digest|roundup|recording|recap|product update)\b/i.test(subject)) return "incompleteMessages";
+    return {messageId: msg.id, subject, ...sender, kind: "upcoming", evidenceIssue: "unresolved-body"};
   }
+}
+async function readMail(msg: GwsMessageFull, payload: GwsMessagePart, subject: string, sender: NonNullable<ReturnType<typeof assessSender>>, run: typeof runGws): Promise<GmailMeetingCandidate | "excludedNonMeeting"> {
+  const messageId = msg.id, parts = findPart(payload);
   if (!parts.length) throw new Error("Gmail body unresolved");
   let acquiredBytes = parts.reduce((sum, part) => sum + Buffer.byteLength(base64UrlDecode(part.body?.data ?? "")), 0);
   for (const part of parts) if (part.body?.attachmentId !== undefined) {
@@ -166,11 +160,13 @@ async function fetchOne(messageId: string, run = runGws, onFetched = () => {}, o
     if (acquiredBytes > MAX_SCAN_CHARS * 10) throw new Error("Gmail content acquisition incomplete");
     part.body = {data: attachment.data};
   }
-  const resolved = {mimeType: "multipart/mixed", parts}, bodyText = decodeGmailBody(resolved);
-  if (msg.snippet !== undefined && typeof msg.snippet !== "string") throw new Error("Invalid Gmail snippet");
-  const fields = parts.map(part => [base64UrlDecode(part.body?.data ?? ""), part.mimeType === "text/html"] as const);
+  const isInvite = (part: GwsMessagePart) => CALENDAR_MIME.has(part.mimeType ?? ""), textParts = parts.filter(part => !isInvite(part));
+  const invite = readInvites(parts.filter(isInvite).map(part => base64UrlDecode(part.body?.data ?? "")));
+  if (invite?.reply) return "excludedNonMeeting"; // Someone's answer to an invite, not an invite.
+  const bodyText = decodeGmailBody({mimeType: "multipart/mixed", parts: textParts});
+  const fields = textParts.map(part => [base64UrlDecode(part.body?.data ?? ""), part.mimeType === "text/html"] as const);
   const links = new Set<string>(), htmlLinks = new Set<string>();
-  for (const [field, isHtml] of [...fields, [msg.snippet ?? "", false] as const]) {
+  for (const [field, isHtml] of [...fields, [invite?.text ?? "", false] as const, [msg.snippet ?? "", false] as const]) {
     if (field.length > MAX_SCAN_CHARS * 10) throw new Error("Gmail content acquisition incomplete");
     for (let offset = 0; offset < field.length;) {
       let end = Math.min(offset + MAX_SCAN_CHARS, field.length);
@@ -185,18 +181,21 @@ async function fetchOne(messageId: string, run = runGws, onFetched = () => {}, o
   }
   const linkText = `${bodyText}\n${[...htmlLinks].join("\n")}`, evidenceText = [...links].join("\n");
   if (evidenceText.length > MAX_SCAN_CHARS) throw new Error("Gmail link acquisition incomplete");
-  if (msg.threadId !== undefined && (typeof msg.threadId !== "string" || !/^[A-Za-z0-9_-]{1,256}$/.test(msg.threadId))) throw new Error("Invalid Gmail thread");
   const registrationUrl = REGISTER_URL_RE.exec(evidenceText)?.[0];
-  const link = resolveEventMeetingLink({description: evidenceText});
+  const link = resolveEventMeetingLink({description: evidenceText, manyMeetings: !invite});
   const meetingUrl = link.url;
   const literalRecording = [...linkText.matchAll(new RegExp(RECORDING_URL_RE.source, "gi"))].map(match => match[0]).find(url =>
     supportedMeetingUrl(url) || /^https:\/\/drive\.google\.com\//.test(url));
   const receivedAt = typeof msg.internalDate === "string" && /^\d{1,16}$/.test(msg.internalDate) && Number.isSafeInteger(Number(msg.internalDate)) &&
     Number(msg.internalDate) <= Date.now() ? new Date(Number(msg.internalDate)).toISOString() : undefined;
-  const times = fields.map(([text, isHtml]) => extractSessionDateTime(isHtml ? stripHtml(text) : text, {receivedAt})), parsed = times.filter(time => time.startTime);
-  if (parsed.length && times.some((time, i) => !time.startTime && /\b(?:date|time):/i.test(stripHtml(fields[i]![0])))) throw new Error("Gmail time evidence unresolved");
-  if (parsed.some(time => time.timeProvenance?.yearSource !== "explicit" || time.startTime !== parsed[0]!.startTime || time.endTime !== parsed[0]!.endTime)) { const registrationOnly = !meetingUrl && Boolean(registrationUrl || /\b(?:save (?:my|your) spot|register anyway|reserve (?:my|your) spot)\b/i.test(bodyText));
-    return {messageId: msg.id, subject, ...sender, receivedAt, ...(msg.threadId ? {threadId: msg.threadId} : {}), meetingUrl, registrationUrl, evidenceIssue: "unresolved-body", ...(registrationOnly ? {registrationOnly: true} : {}), ...(link.issue || registrationOnly ? {meetingLinkIssue: link.issue ?? "registration-only"} : {})}; }
+  const times = fields.map(([text, isHtml]) => extractSessionDateTime(isHtml ? stripHtml(text) : text, {receivedAt})), bodyTimes = times.filter(time => time.startTime);
+  const unreadTime = times.some((time, i) => !time.startTime && /\b(?:date|time):/i.test(stripHtml(fields[i]![0])));
+  // The invite file states the meeting's own time; body text may only agree with it.
+  const inviteUsable = Boolean(invite?.startTime && !invite.cancelled && !unreadTime && bodyTimes.every(time => time.startTime === invite.startTime));
+  const parsed: typeof times = inviteUsable ? [{startTime: invite!.startTime, endTime: invite!.endTime, timeProvenance: {yearSource: "explicit", dateText: invite!.startTime!.slice(0, 10), timeZones: ["UTC"]}}] : bodyTimes;
+  if (!invite && parsed.length && unreadTime) throw new Error("Gmail time evidence unresolved");
+  if (invite && !inviteUsable || parsed.some(time => time.timeProvenance?.yearSource !== "explicit" || time.startTime !== parsed[0]!.startTime || time.endTime !== parsed[0]!.endTime)) { const registrationOnly = !meetingUrl && Boolean(registrationUrl || REGISTER_WORDS_RE.test(bodyText));
+    return {messageId: msg.id, subject, ...sender, receivedAt, ...(msg.threadId ? {threadId: msg.threadId} : {}), meetingUrl, registrationUrl, evidenceIssue: "unresolved-body", ...(invite?.cancelled && invite.startTime ? {startTime: invite.startTime, endTime: invite.endTime} : {}), ...(registrationOnly ? {registrationOnly: true} : {}), ...(link.issue || registrationOnly ? {meetingLinkIssue: link.issue ?? "registration-only"} : {})}; }
   const { startTime, endTime, timeProvenance } = parsed.length && parsed.every(time => time.startTime === parsed[0]!.startTime && time.endTime === parsed[0]!.endTime)
     ? parsed[0]! : {};
   const target = meetingUrl ? recognise(meetingUrl) : undefined;
@@ -212,7 +211,7 @@ async function fetchOne(messageId: string, run = runGws, onFetched = () => {}, o
   const invitationText = [subject, bodyText, msg.snippet ?? ""].join("\n");
   const directJoin = [...links].some(url => recognise(url)?.kind === "join"), eventTopic = /\b(?:webinar|seminar|webcast|educator dialogues|in[- ]focus|online workshop|virtual conference|meeting|session)\b/i.test(invitationText);
   const invitation = /\binvit(?:ation|ed|e)\b/i.test(invitationText) && (directJoin || eventTopic) || eventTopic && /\b(?:join|register|attend|registration|reminder|confirmation|confirmed|reserve|watch live)\b/i.test(invitationText);
-  const timedRegistration = Boolean(startTime && /\b(?:save (?:my|your) spot|register anyway|reserve (?:my|your) spot)\b/i.test(invitationText));
+  const timedRegistration = Boolean(startTime && REGISTER_WORDS_RE.test(invitationText));
   if (kind === "past-recording" || !(directJoin || registrationUrl || youtubeIds.size || timedRegistration) ||
       !(invitation || startTime) || (!startTime && /\b(?:newsletter|digest|roundup|promotional|weekly update|account verification|activate your account|product update)\b/i.test(invitationText))) return "excludedNonMeeting";
   const registrationOnly = (timedRegistration || REGISTER_URL_RE.test(`${linkText}\n${msg.snippet ?? ""}`)) && !meetingUrl;

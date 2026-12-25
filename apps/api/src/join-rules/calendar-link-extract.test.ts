@@ -6,7 +6,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { resolveEventMeetingLink as r, recognise, MAX_SCAN_CHARS, MAX_CANDIDATES } from "./calendar-link-extract.js";
+import { resolveEventMeetingLink as r, readInvites, recognise, MAX_SCAN_CHARS, MAX_CANDIDATES } from "./calendar-link-extract.js";
 
 const ZOOM = "https://us02web.zoom.us/j/1234567890?pwd=abc";
 const ZOOM_W = "https://us02web.zoom.us/w/1234567890";
@@ -80,6 +80,24 @@ test("two different join links are ambiguous: no url; same meeting twice is one"
   assert.deepEqual(d(`${ZOOM} and https://us02web.zoom.us/j/9999999999`), { issue: "ambiguous" });
   assert.equal(d(`${ZOOM} and https://zoom.us/j/1234567890?pwd=abc`).url, ZOOM, "same identity and passcode, first URL kept");
   assert.deepEqual(l(`${ZOOM} ${MEET}`), { issue: "ambiguous" });
+});
+
+test("a Teams /meet/ link with one thread link is one meeting; any further meeting is ambiguous", () => {
+  const short = "https://teams.microsoft.com/meet/424990000000001?p=x";
+  for (const text of [`${short} ${TEAMS}`, `${TEAMS} ${short}`]) assert.equal(d(text).url, new URL(TEAMS).href);
+  assert.equal(d(short).url, short);
+  for (const other of [ZOOM, "https://teams.microsoft.com/meet/424990000000002", TEAMS.replace("abc", "xyz")]) assert.deepEqual(d(`${short} ${TEAMS} ${other}`), { issue: "ambiguous" });
+});
+
+test("invite files: crafted unclosed events stay cheap, and a repeated clock hour, bad end or parametrised cancel is not a time to join", () => {
+  const event = (...lines: string[]) => ["BEGIN:VEVENT", ...lines, "END:VEVENT"].join("\r\n"), began = Date.now();
+  assert.equal(readInvites(["BEGIN:VEVENT\n".repeat(77000)])?.startTime, undefined);
+  assert.equal(readInvites(["BEGIN:VEVENT\n" + 'DTSTART;X="\n'.repeat(77000)])?.startTime, undefined);
+  assert.ok(Date.now() - began < 3000);
+  assert.equal(readInvites([event("DTSTART:20271128T110000Z")])?.startTime, "2027-11-28T11:00:00.000Z");
+  assert.equal(readInvites([event("DTSTART;TZID=America/New_York:20261101T013000")])?.startTime, undefined);
+  assert.equal(readInvites([event("DTSTART:20271128T110000Z", "DTEND;TZID=Nowhere/Land:20271128T120000")])?.startTime, undefined);
+  assert.equal(readInvites([event("DTSTART:20271128T110000Z", "STATUS;X-A=b:CANCELLED")])?.cancelled, true);
 });
 
 test("location wins over description; location platform disambiguates description", () => {

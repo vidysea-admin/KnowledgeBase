@@ -187,7 +187,7 @@ export function isDirectWebinarJoin(url: unknown, startTime: string): url is str
     return !parsed.username && !parsed.password && (
       (parsed.hostname === "meet.google.com" && /^\/[a-z]{3}-[a-z]{4}-[a-z]{3}\/?$/.test(parsed.pathname)) ||
       ((parsed.hostname === "zoom.us" || parsed.hostname.endsWith(".zoom.us")) && /^\/(j|w)\/\d+\/?$/.test(parsed.pathname)) ||
-      (parsed.hostname === "teams.microsoft.com" && parsed.pathname.startsWith("/l/meetup-join/")));
+      (parsed.hostname === "teams.microsoft.com" && (parsed.pathname.startsWith("/l/meetup-join/") || /^\/meet\/\d{6,}\/?$/.test(parsed.pathname))));
   } catch { return false; }
 }
 

@@ -153,11 +153,11 @@ const DATE_PATTERN = String.raw`(?:\d{4}-\d{2}-\d{2}|(?:${MONTH_PATTERN})\.?\s+\
 const DATE_RE = new RegExp(String.raw`(?<![\w.-])${DATE_PATTERN}(?!\d)`, "gi");
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const DATE_NEAR_LABEL_RE = /\b(?:Day\s*&?\s*Date|Date\s*&?\s*Time|Date)\b[\s:*]*/gi;
-const TIME_SINGLE_RE = /(?<![\w:.])(\d+(?::\d+)?\s*[AP]M)\b(?:[ \t]*(Pacific(?:[ \t]+Time)?|Eastern(?:[ \t]+Time)?|PDT|PST|EDT|EST|PT|ET|IST|UTC|GMT)\b)?/gi;
-const TZ_OFFSET_MINUTES: Record<string, number> = { IST: 330, UTC: 0, GMT: 0 };
+const TIME_SINGLE_RE = /(?<![\w:.])(\d+(?::\d+)?\s*[AP]M)\b(?:[ \t]*(Pacific(?:[ \t]+Time)?|Eastern(?:[ \t]+Time)?|PDT|PST|EDT|EST|PT|ET|India(?:[ \t]+Standard[ \t]+Time)?|IST|UTC|GMT)\b)?/gi;
+const TZ_OFFSET_MINUTES: Record<string, number> = { IST: 330, INDIA: 330, "INDIA STANDARD TIME": 330, UTC: 0, GMT: 0 };
 const TIME_ZONES: Record<string, string> = { PT: "America/Los_Angeles", PDT: "America/Los_Angeles", PST: "America/Los_Angeles",
   PACIFIC: "America/Los_Angeles", "PACIFIC TIME": "America/Los_Angeles", ET: "America/New_York", EDT: "America/New_York",
-  EST: "America/New_York", EASTERN: "America/New_York", "EASTERN TIME": "America/New_York", IST: "Asia/Kolkata", UTC: "UTC", GMT: "UTC" };
+  EST: "America/New_York", EASTERN: "America/New_York", "EASTERN TIME": "America/New_York", IST: "Asia/Kolkata", INDIA: "Asia/Kolkata", "INDIA STANDARD TIME": "Asia/Kolkata", UTC: "UTC", GMT: "UTC" };
 
 export interface SessionTimeProvenance {
   yearSource: "explicit" | "provider-receivedAt" | "reference";
@@ -262,4 +262,20 @@ export function extractSessionDateTime(text: string, context: {receivedAt?: stri
   });
   if (candidates.length !== 1) return {};
   return {...candidates[0], timeProvenance: {yearSource, dateText: dateStr, timeZones: [...new Set(groups.map(group => TIME_ZONES[group.zone.toUpperCase().replace(/\s+/g, " ")]!))], ...(referenceTime ? {referenceTime} : {})}};
+}
+
+/** Plain text of an HTML mail part, for the time parser above. */
+export function stripHtml(html: string): string {
+  return html
+    .replace(/<style[\s\S]*?<\/style>/gi, "")
+    .replace(/<script[\s\S]*?<\/script>/gi, "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/p>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/gi, '"');
 }
