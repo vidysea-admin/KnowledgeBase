@@ -19,7 +19,7 @@
 #
 # Time: a wall-clock deadline (from script start, not summed sleeps). The idle wait ends at min(BOT_DEPLOY_MAX_WAIT_S,
 # BOT_DEPLOY_STEP_BUDGET_S - BOT_DEPLOY_RESERVE_S); the update is refused (exit 75) if less than RESERVE_S (default 900) of the step budget
-# would remain for update + verify. cloudbuild.bot.yaml gives the Deploy step a 3300s timeout = 2400 wait + 900 reserve.
+# would remain for update + verify. docker/meeting-bot/cloudbuild.yaml gives the Deploy step a 3300s timeout = 2400 wait + 900 reserve.
 #
 # Older-SHA race: before updating, the deployed image tag is read; if it is a commit that has COMMIT_SHA as an ancestor (or equals it)
 # the update is SKIPPED (exit 0), so a slow older build cannot overwrite a newer one. Needs git history of the checkout; if git or the
@@ -55,7 +55,7 @@ if [ "${1:-}" = "--decide" ]; then decide; exit $?; fi
 IMAGE="${1:-}"
 if [ -z "$IMAGE" ]; then echo "usage: COMMIT_SHA=<sha> $0 <image> | --decide" >&2; exit 64; fi
 if [ -z "${COMMIT_SHA:-}" ]; then
-  echo "[bot-deploy] ERROR: COMMIT_SHA is empty. A manual 'gcloud builds submit' has no commit; pass --substitutions=COMMIT_SHA=<git sha> (cloudbuild.bot.yaml) or export COMMIT_SHA for a direct run." >&2
+  echo "[bot-deploy] ERROR: COMMIT_SHA is empty. A manual 'gcloud builds submit' has no commit; pass --substitutions=COMMIT_SHA=<git sha> (docker/meeting-bot/cloudbuild.yaml) or export COMMIT_SHA for a direct run." >&2
   exit 64
 fi
 

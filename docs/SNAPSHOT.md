@@ -76,6 +76,7 @@ Read next: `docs/HLD.md` (pipeline stage status, deployment) and `docs/LLD.md` (
   - `schema/fixtures/`
 - `scripts/`
   - `scripts/demo/`
+  - `scripts/deploy/`
   - `scripts/eval/`
   - `scripts/lib/`
   - `scripts/live-verify/`

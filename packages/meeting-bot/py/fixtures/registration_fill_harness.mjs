@@ -3,8 +3,8 @@
 // or {sleep: seconds} -> advances a virtual clock that drives the page's setTimeout/setInterval (so settle waits are instant).
 import readline from "node:readline";
 import { createRequire } from "node:module";
-const require = createRequire(new URL("../../../../apps/web/package.json", import.meta.url));
-const { JSDOM } = require("jsdom");
+const requireWeb = createRequire(new URL("../../../../apps/web/package.json", import.meta.url));
+const { JSDOM } = requireWeb("jsdom");
 let now = 0, seq = 0, clicks = 0, window;
 const timers = new Map();
 const advance = ms => {
