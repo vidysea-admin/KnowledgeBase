@@ -249,8 +249,9 @@ export function normalizeCapture(video: string, lean = false): string {
 }
 /** Plan A7 (D-257): argv for the --index step. LKB_INDEX_PRODUCTION=1 (exactly) forwards D-204's production flag; the
   * other two parts of that opt-in (MONGODB_DB=lkb_prod, MONGO_WORK_DB=lkb_prod) are still checked by sync-session.mjs itself. */
+/** D-276: always --grounded-notes. Without it one note the judge rejects fails the whole session; with it that note is dropped. */
 export function syncSessionIndexArgs(sessionId: string, env: Record<string, string | undefined> = process.env): string[] {
-  const args = [path.join(REPO_ROOT, "scripts", "webinar", "sync-session.mjs"), sessionId, "--emit-files", "--index"];
+  const args = [path.join(REPO_ROOT, "scripts", "webinar", "sync-session.mjs"), sessionId, "--emit-files", "--index", "--grounded-notes"];
   return env.LKB_INDEX_PRODUCTION === "1" ? [...args, "--i-know-this-is-production"] : args;
 }
 /** Index-step log: only the tail is kept so a long-lived session dir cannot grow without bound. */

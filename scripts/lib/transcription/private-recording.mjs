@@ -4,7 +4,7 @@ import { lstatSync, realpathSync, readFileSync, readSync, openSync, closeSync } 
 import * as childProcess from "node:child_process"; // namespace: a stubbed child_process without spawnSync fails closed, not at link time
 import { createRequire } from "node:module";
 import path from "node:path";
-import { assertQaGenerationShape, qaReportFailureReasons } from "./transcript-qa-generation.mjs";
+import { assertQaGenerationShape, qaReportFailureReasons, providerFailureReasons, silentTranscriptReason, withoutSilence } from "./transcript-qa-generation.mjs";
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const digest = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
@@ -157,13 +157,16 @@ export function verifyTrustedRecordingPrivacyAdmission({ root, sessionId, source
       JSON.stringify(qa.privacy) !== JSON.stringify(proof) || !digest(validation.turnsSha256) || qa.turnsSha256 !== validation.turnsSha256 ||
       fileHash(confined(path.resolve(root), path.join(dir, "turns.json"))) !== validation.turnsSha256 ||
       JSON.stringify(JSON.parse(readFileSync(path.resolve(root, dir, "turns.json")))) !== JSON.stringify(turns)) throw new Error("Captured QA/turn generation mismatch");
-  for (const report of [qa.merged, ...qa.spans.filter(s => s.accepted).flatMap(s => [s.report, s.providerReport])]) {
-    if (!report || qaReportFailureReasons(report, "capture admission").length) throw new Error("Accepted captured provider anomalies refuse admission");
+  const accepted = qa.spans.filter(s => s.accepted);
+  for (const report of [qa.merged, ...accepted.map(s => s.report)]) {
+    if (!report || qaReportFailureReasons(report, "capture admission").length || accepted.some(s => !s.providerReport || providerFailureReasons(s, "capture admission").length)) throw new Error("Accepted captured provider anomalies refuse admission");
   }
   if (!Array.isArray(turns) || turns.some(t => !t || !Number.isFinite(t.tStart) || !Number.isFinite(t.tEnd) || t.tStart < 0 || t.tEnd < t.tStart || t.tEnd > durationSeconds) ||
       context.filterSpanTurns(turns, 0, durationSeconds).privacy.excludedIndices.length) throw new Error("Protected or invalid committed capture turns");
   // Same silence the producer used and validation independently re-detected; bound by qaSha256 and the sanitized-audio hash.
   const silentIntervals = verifiedSilenceIntervals(qa.silence, context.sanitizedAudioSha256);
+  const silentReason = silentTranscriptReason({ turns, silentIntervals, durationSeconds, publicIntervals: context.publicIntervals });
+  if (silentReason) throw new Error(`Captured admission refused: ${silentReason}`);
   if (!evaluateRecordingCoverage({ privacy: context, turns, durationSeconds, silentIntervals, requireTurns: true }).complete && validation.partialAccepted !== true) throw new Error("Genuine public speech missing from validated capture");
   context.verifyCurrent();
   if (fileHash(qaFile) !== validation.qaSha256 || fileHash(confined(path.resolve(root), path.join(dir, "turns.json"))) !== validation.turnsSha256) throw new Error("Capture QA/turns changed during admission");
@@ -250,18 +253,6 @@ function assertSilentIntervals(list) {
     if (!w || !Number.isFinite(w.tStart) || !Number.isFinite(w.tEnd) || w.tStart < previousEnd || w.tEnd <= w.tStart) silenceFail("Invalid silence intervals");
     previousEnd = w.tEnd;
   }
-}
-function withoutSilence(intervals, silent) {
-  const out = [];
-  for (const w of intervals) {
-    let cursor = w.tStart;
-    for (const s of silent.filter(s => s.tEnd > w.tStart && s.tStart < w.tEnd)) {
-      if (s.tStart > cursor) out.push({ tStart: cursor, tEnd: s.tStart });
-      cursor = Math.max(cursor, s.tEnd);
-    }
-    if (w.tEnd > cursor) out.push({ tStart: cursor, tEnd: w.tEnd });
-  }
-  return out;
 }
 
 /** Compute genuine missing public time; trusted private silence never creates synthetic turns. */

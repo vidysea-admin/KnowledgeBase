@@ -10,7 +10,7 @@ test("A7: without LKB_INDEX_PRODUCTION=1 the index step never carries the produc
     { LKB_INDEX_PRODUCTION: "yes" }, { LKB_INDEX_PRODUCTION: " 1" }, { LKB_INDEX_PRODUCTION: "1 " },
     { MONGODB_DB: "lkb_prod", MONGO_WORK_DB: "lkb_prod" }]) {
     const args = syncSessionIndexArgs("sess-1", env);
-    assert.deepEqual(args.slice(-3), ["sess-1", "--emit-files", "--index"], JSON.stringify(env));
+    assert.deepEqual(args.slice(1), ["sess-1", "--emit-files", "--index", "--grounded-notes"], JSON.stringify(env));
     assert.ok(!args.includes(FLAG), JSON.stringify(env));
   }
 });
@@ -18,7 +18,7 @@ test("A7: without LKB_INDEX_PRODUCTION=1 the index step never carries the produc
 test("A7: LKB_INDEX_PRODUCTION=1 forwards exactly the D-204 flag, last, once", () => {
   const args = syncSessionIndexArgs("sess-1", { LKB_INDEX_PRODUCTION: "1" });
   assert.match(args[0]!, /scripts[\\/]webinar[\\/]sync-session\.mjs$/);
-  assert.deepEqual(args.slice(1), ["sess-1", "--emit-files", "--index", FLAG]);
+  assert.deepEqual(args.slice(1), ["sess-1", "--emit-files", "--index", "--grounded-notes", FLAG]);
 });
 
 test("A7: the flag string matches the guard's own constant", async () => {

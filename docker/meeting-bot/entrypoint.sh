@@ -153,6 +153,16 @@ if [ -n "$ATTENDANCE_ACCOUNT" ]; then
     bad_setting "LKB_SLOT_READINESS=operator needs 2 to 8 capture slots in LKB_CAPTURE_SLOTS"
   fi
   NEEDS_INDEX=1; NEEDS_VIDEO=1
+  # D-273: the loop reads Gmail and Calendar through gws. With a bucket (the server) nothing keeps ~/.config/gws across a
+  # restart and there is no shell to sign in, so the sign-in comes from a `gws auth export` file (a mounted secret).
+  # The laptop run (no bucket) keeps its gws volume and needs no file. The path and its content are never printed.
+  if [ -n "$(trimmed GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE)" ]; then
+    if [ ! -f "${GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE}" ] || [ ! -r "${GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE}" ] || [ ! -s "${GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE}" ]; then
+      bad_setting "GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE does not name a readable, non-empty file (the value is used exactly as written, spaces included)"
+    fi
+  elif [ -n "$BUCKET" ]; then
+    need_setting GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE
+  fi
 fi
 if [ "$MODE" = "record-once" ]; then
   case "$RECORD_ARGS_N" in *" --transcribe "*|*" --index "*) need_setting GEMINI_API_KEY ;; esac

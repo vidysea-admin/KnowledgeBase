@@ -31,7 +31,7 @@ import { realUploadTransport } from "./lib/real-upload-transport.mjs";
 import { immutableTranscriptTurns, writeTranscriptGeneration } from "./lib/transcript-provenance.mjs";
 import { validateTurns } from "./webinar/process-video.mjs";
 import { dispatchRecordingTranscription } from "./lib/transcription/recording-dispatch.mjs";
-import { buildTranscriptQaGeneration } from "./lib/transcription/transcript-qa-generation.mjs";
+import { excludeSilentTurns, refuseSilentTranscript, buildTranscriptQaGeneration } from "./lib/transcription/transcript-qa-generation.mjs";
 import { loadTrustedRecordingPrivacy, recordingSpanCoverage, readSealedCaptureInput, resolveSealedCaptureAudio, snapshotSilenceEvidence } from "./lib/transcription/private-recording.mjs";
 import {
   SINGLE_CALL_FLAG, TRANSCRIPT_QA_FLAG, flagOn, applyTranscriptQa, summariseQaReport, planTranscriptionPath,
@@ -144,16 +144,18 @@ async function main() {
     return realUploadTransport(req);
   };
   const coverage = (turns, offsetSeconds, durationSeconds, silent = silence?.intervals ?? [], requireTurns = false) => recordingSpanCoverage({ privacy, turns, offsetSeconds, durationSeconds, findTimeGaps, gapThresholdSeconds: GAP_THRESHOLD_SECONDS, tailThresholdSeconds: SHORTFALL_THRESHOLD_SECONDS, silentIntervals: silent, requireTurns });
+  const refuseSpeechless = turns => refuseSilentTranscript({ turns, silentIntervals: silence?.intervals ?? [], durationSeconds, publicIntervals: privacy?.publicIntervals });
   const privacyProof = privacy ? { receiptSha256: privacy.receiptSha256, sanitizedAudioSha256: privacy.sanitizedAudioSha256, publicIntervals: privacy.publicIntervals } : undefined;
 
   function checkedAttempt(once, mediaDurationSeconds, label, attempt, offsetSeconds) {
-    const providerReport = privacy && qaOn ? structuredClone(clampAndValidateTurns(once.turns, mediaDurationSeconds).report) : undefined;
+    const providerReport = qaOn ? structuredClone(clampAndValidateTurns(once.turns, mediaDurationSeconds).report) : undefined;
     if (providerReport) for (const run of providerReport.hallucination.repeatedRuns) run.text = "[redacted provider repetition]";
     const filtered = privacy ? privacy.filterSpanTurns(once.turns, offsetSeconds, mediaDurationSeconds) : { turns: once.turns };
-    const spanQa = applyTranscriptQa({ enabled: qaOn, turns: filtered.turns, durationSeconds: mediaDurationSeconds, clamp: clampAndValidateTurns });
+    const spoken = excludeSilentTurns(filtered.turns, silence?.intervals ?? [], { offsetSeconds, mediaDurationSeconds, durationSeconds, log: m => console.log(`span ${label}: ${m}`) });
+    const spanQa = applyTranscriptQa({ enabled: qaOn, turns: spoken.turns, durationSeconds: mediaDurationSeconds, clamp: clampAndValidateTurns });
     if (privacy && spanQa.report) for (const run of spanQa.report.hallucination.repeatedRuns) run.text = "[redacted provider repetition]";
     const audit = spanQa.report ? { id: `${label}-a${attempt}`, label, attempt, accepted: false, offsetSeconds, report: spanQa.report,
-      ...(privacy ? { providerReport, privacy: filtered.privacy } : {}) } : null;
+      ...(privacy ? { providerReport, privacy: filtered.privacy } : {}), ...(spoken.silence ? { providerReport, silence: spoken.silence } : {}) } : null;
     if (audit) spanQaReports.push(audit);
     if (privacy && privacy.filterSpanTurns(spanQa.turns, offsetSeconds, mediaDurationSeconds).turns.length !== spanQa.turns.length) throw new Error("QA-repaired timing overlaps protected capture; publication refused");
     if (audit && (audit.report.clampedCount > 0 || audit.report.dropped.length > 0)) console.log(`span ${label} ${summariseQaReport(audit.report)}`);
@@ -167,9 +169,7 @@ async function main() {
     if (privacy && (guardedPath !== privacy.audioPath || proof.sha256 !== audioSha256 || proof.receiptSha256 !== privacy.receiptSha256)) throw new Error("Guarded provider input differs from immutable snapshot");
     if (privacy && createHash("sha256").update(readFileSync(snapshotAudioPath)).digest("hex") !== audioSha256) throw new Error("Immutable public snapshot changed; upload refused");
     const { fileUri, name } = await uploadFile(bytes, mimeType, countedTransport, apiKey, displayName);
-    const MAX_POLLS = 20;
-    const POLL_DELAY_MS = 5000;
-    let state = "PROCESSING";
+    const MAX_POLLS = 20, POLL_DELAY_MS = 5000; let state = "PROCESSING";
     for (let p = 0; p < MAX_POLLS && state === "PROCESSING"; p++) {
       if (p > 0) await new Promise((r) => setTimeout(r, POLL_DELAY_MS));
       state = await pollFileState(name, countedTransport, apiKey);
@@ -252,6 +252,7 @@ async function main() {
     if (privacy && audioSha256 !== privacy.sanitizedAudioSha256) throw new Error("Immutable audio is not the proved public capture");
     if (ffprobeDurationSeconds(snapshotAudioPath) !== durationSeconds) throw new Error("recording changed before transcription; publication refused");
     silence = snapshotSilenceEvidence({ audioPath: snapshotAudioPath, audioSha256, durationSeconds, log: console.log });
+    refuseSpeechless([]); // before any provider request: nothing to transcribe
     dispatch = await dispatchRecordingTranscription({ plan, durationSeconds, chunkedBoundaries, log: console.log,
       singleAttempt: async () => checkedAttempt(await transcribeSpanOnce(readFileSync(snapshotAudioPath), "single-a1", durationSeconds), durationSeconds, "single", 1, 0).turns,
       complete: turns => { const c = coverage(turns, 0, durationSeconds, undefined, true); return c.leadingShortfall <= GAP_THRESHOLD_SECONDS && c.complete; },
@@ -303,6 +304,7 @@ async function main() {
     console.log("no internal gaps found -- transcript coverage is genuinely continuous");
   }
 
+  refuseSpeechless(mergedTurns);
   validateTurns(immutableTranscriptTurns(tenantId, sessionId, mergedTurns), durationSeconds, { tenantId, sessionId });
   // Validate report structure before transcript publication; the final proof uses actual committed bytes below.
   if (qa.report) buildTranscriptQaGeneration({ turnsBytes: Buffer.alloc(0), durationSec: durationSeconds, spans: spanQaReports, merged: qa.report, privacy: privacyProof, silence: silence ?? undefined });
@@ -314,8 +316,7 @@ async function main() {
   const turnsBytes = readFileSync(turnsPath);
   if (qa.report) publishJson(join(DATA_DIR, sessionId, "transcript-qa.json"), buildTranscriptQaGeneration({ turnsBytes, durationSec: durationSeconds, spans: spanQaReports, merged: qa.report, privacy: privacyProof, silence: silence ?? undefined }));
   if (singleOn) publishJson(join(DATA_DIR, sessionId, "transcription-path.json"), { version: 1, tenantId, sessionId,
-    ...dispatch.provenance, model: process.env.GEMINI_STT_MODEL || "gemini-3.5-flash", durationSeconds,
-    audioSha256,
+    ...dispatch.provenance, model: process.env.GEMINI_STT_MODEL || "gemini-3.5-flash", durationSeconds, audioSha256,
     turnsSha256: createHash("sha256").update(turnsBytes).digest("hex"), providerAttempts, protocolRequests,
   });
 }

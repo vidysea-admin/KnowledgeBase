@@ -78,7 +78,7 @@ test('A8 (D-257): the graph index stage forwards the D-204 flag only under LKB_I
       const handlers = createSessionHandlers({root, id: 'session', env, validateIndexProof: () => { throw new Error('stop after the child'); },
         runScript: async (_root, script, args) => { if (script.endsWith('sync-session.mjs')) seen = args; }});
       await handlers.index({tenantId: 'tenant-a', runKey: 'session'});
-      assert.deepEqual(seen?.slice(0, 3), ['session', '--emit-files', '--index'], JSON.stringify(env));
+      assert.deepEqual(seen?.slice(0, 4), ['session', '--emit-files', '--index', '--grounded-notes'], JSON.stringify(env));
       assert.equal(seen.includes('--i-know-this-is-production'), want, JSON.stringify(env));
     }
   } finally { rmSync(root, {recursive: true, force: true}); }

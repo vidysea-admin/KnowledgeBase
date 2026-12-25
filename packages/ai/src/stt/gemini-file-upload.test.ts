@@ -31,8 +31,12 @@ test("measured final fallback replays both exact 172-byte captures without chang
     [CAPTURED_AV_RESPONSE, "9169b00d13f90b0a617cd4ecf40e20a84f8e42bef6918d2f4f3847a35564d82f"]]) {
     assert.equal(Buffer.byteLength(text!), 172);
     assert.equal(createHash("sha256").update(text!).digest("hex"), sha256);
+    // D-274: the second marker carries no speaker name; it still starts its own turn, inheriting spk:0.
     const legacy = parseDiarizedTranscript(text!);
-    assert.equal(legacy[0]!.tEnd, 30);
+    assert.equal(legacy.length, 2);
+    assert.deepEqual(legacy.map(t => t.speakerRef), ["spk:0", "spk:0"]);
+    assert.equal(legacy[0]!.tEnd, legacy[1]!.tStart);
+    assert.equal(legacy[1]!.text, "The video shows a changing pattern and a frame counter. Test number one.");
     for (const duration of [12.650958, 15]) {
       let calls = 0;
       const transport: UploadTransport = async req => {
@@ -42,7 +46,7 @@ test("measured final fallback replays both exact 172-byte captures without chang
         return {status: 200, headers: {}, body: {candidates: [{content: {parts: [{text}]}, finishReason: "STOP"}]}};
       };
       const result = await transcribeUploadedAudio("files/captured", transport, API_KEY, undefined, duration);
-      assert.deepEqual(result.turns, [{...legacy[0], tEnd: duration}]);
+      assert.deepEqual(result.turns, [legacy[0], {...legacy[1], tEnd: duration}]);
       assert.equal(calls, 1);
     }
   }
@@ -193,10 +197,13 @@ test("parseDiarizedTranscript real bug repro (u1-toc-sept-catchup, 2026-09-25): 
   assert.equal(garbled.length, 60, "fixture must reproduce the exact boundary length");
   const text = `[00:00] Anuradha: intro text here. [00:05] ${garbled}: Psychology would only have one intake.`;
   const turns = parseDiarizedTranscript(text);
-  assert.equal(turns.length, 2);
-  assert.equal(turns[1]!.speakerRef, "Anuradha", "a 60-char capture must inherit the previous turn's real speaker, not stay as a sentence fragment");
-  assert.match(turns[1]!.text, /^through any of the three intakes in a year\. \[32:41\] Anuradha: /, "the swallowed text is recovered into the turn's own content");
-  assert.match(turns[1]!.text, /Psychology would only have one intake\.$/);
+  // D-274: the embedded [32:41] is a marker of its own now, so the garbled capture can no longer form at all.
+  assert.equal(turns.length, 3);
+  assert.equal(turns[1]!.speakerRef, "Anuradha", "the unlabelled marker inherits the previous turn's real speaker");
+  assert.equal(turns[1]!.text, "through any of the three intakes in a year.");
+  assert.equal(turns[2]!.speakerRef, "Anuradha");
+  assert.equal(turns[2]!.tStart, 32 * 60 + 41);
+  assert.equal(turns[2]!.text, "Psychology would only have one intake.");
 });
 
 test("parseDiarizedTranscript: a normal short speaker label right after the first marker is unaffected by the length guard", () => {
@@ -299,4 +306,40 @@ test("transcribeUploadedAudio throws on a totally empty candidates array too", a
     () => transcribeUploadedAudio("files/blocked", transport, API_KEY),
     /blockReason=SAFETY/,
   );
+});
+
+test("D-274 live repro (send-now-20261206030008-68613f): bare [MM:SS] markers with no speaker name each start a turn, so silence filler is visible to QA", () => {
+  const filler = Array.from({length: 8}, (_, i) => `[${String(4 + Math.floor((42 + 10 * i) / 60)).padStart(2, "0")}:${String((42 + 10 * i) % 60).padStart(2, "0")}] yeah`).join(" ");
+  const text = `[00:00] spk:0: Hello. [02:08] My name is someone and I am introducing myself. ${filler}`;
+  const turns = parseDiarizedTranscript(text, 1050);
+  assert.equal(turns.length, 10, "one turn per marker, never one 0-30 s turn holding 17 minutes");
+  assert.equal(turns[1]!.tStart, 128);
+  assert.equal(turns[1]!.speakerRef, "spk:0", "an unlabelled marker inherits the previous speaker");
+  assert.deepEqual(turns.slice(2).map(t => t.text), Array(8).fill("yeah"));
+  assert.ok(turns.every(t => !/\[\d{1,2}:\d{2}\]/.test(t.text)), "no timestamp marker is left inside a turn's text");
+  for (let i = 0; i + 1 < turns.length; i++) assert.equal(turns[i]!.tEnd, turns[i + 1]!.tStart);
+});
+
+test("D-274: a speaker label never reaches past the next marker; [H:MM:SS] bare markers split too", () => {
+  const turns = parseDiarizedTranscript("[00:00] Ann: hi [00:10] no label here [00:20] Bob: later: more [1:00:05] still Bob");
+  assert.deepEqual(turns.map(t => [t.speakerRef, t.tStart, t.text]), [
+    ["Ann", 0, "hi"], ["Ann", 10, "no label here"], ["Bob", 20, "later: more"], ["Bob", 3605, "still Bob"]]);
+});
+
+test("D-274: the diarize prompt forbids filler over silence", async () => {
+  let prompt = "";
+  const transport: UploadTransport = async req => {
+    prompt = JSON.stringify(req.body);
+    return {status: 200, headers: {}, body: {candidates: [{content: {parts: [{text: "[00:00] Ann: hi"}]}, finishReason: "STOP"}]}};
+  };
+  await transcribeUploadedAudio("files/x", transport, API_KEY, undefined, 10);
+  assert.match(prompt, /silence/i);
+  assert.match(prompt, /never .*filler/i);
+});
+
+test("D-274 review: sentence text with a colon after a bare marker is never taken as a speaker label", () => {
+  const turns = parseDiarizedTranscript("[00:00] Ann: hi [00:10] So the point is: we go [00:20] and then: more\r\n[00:30] Speaker 2: yes [00:40] Dr. Anita Rao: ok [00:50] प्रिया: नमस्ते [01:00]\nBob: hello");
+  assert.deepEqual(turns.map(t => [t.speakerRef, t.text]), [
+    ["Ann", "hi"], ["Ann", "So the point is: we go"], ["Ann", "and then: more"],
+    ["Speaker 2", "yes"], ["Dr. Anita Rao", "ok"], ["प्रिया", "नमस्ते"], ["Bob", "hello"]]);
 });

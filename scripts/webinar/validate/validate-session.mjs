@@ -35,6 +35,7 @@ import { flagOn, TRANSCRIPT_QA_FLAG, GAP_THRESHOLD_SECONDS, SHORTFALL_THRESHOLD_
 import { validateTurns } from "../process-video.mjs";
 import { loadWebinarSession } from "../session-rows.mjs";
 import { evaluateTranscriptQaGeneration } from "./transcript-qa-binding.mjs";
+import { silentTranscriptReason } from "../../lib/transcription/transcript-qa-generation.mjs";
 import { turnIntegrityReasons } from "./turn-integrity.mjs";
 import { loadTrustedRecordingPrivacy, evaluateRecordingCoverage, detectSilentIntervals, verifiedSilenceIntervals } from "../../lib/transcription/private-recording.mjs";
 
@@ -133,6 +134,8 @@ export async function validateSession({ root = DEFAULT_ROOT, sessionId, duration
       silentIntervals = claimed; silenceApplied = true;
     });
   } else if (!privacy && detected) { silentIntervals = detected; silenceApplied = true; }
+  const silentReason = turns.length ? silentTranscriptReason({ turns, silentIntervals, durationSeconds: duration, publicIntervals: privacy?.publicIntervals }) : null;
+  if (silentReason) reasons.push(silentReason); // never covered by --accept-partial: these turns were not said
   const silenceAware = !privacy && silentIntervals.length > 0;
   const publicCoverage = privacy || silenceAware ? evaluateRecordingCoverage({ privacy: privacy ?? { publicIntervals: [{ tStart: 0, tEnd: duration }] }, turns, durationSeconds: duration,
     gapThresholdSeconds: GAP_THRESHOLD_SECONDS, tailThresholdSeconds: SHORTFALL_THRESHOLD_SECONDS, silentIntervals, requireTurns: true }) : null;

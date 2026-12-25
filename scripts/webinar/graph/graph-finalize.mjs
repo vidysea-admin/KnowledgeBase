@@ -72,7 +72,7 @@ export function createSessionHandlers({root, id, title, artifact, capture, env, 
     index: guard(async (ctx) => {
       assertTenant(ctx);
       // A8 (D-257): same fixed opt-in as the sequential path (record-finalize syncSessionIndexArgs); sync-session checks the other two parts.
-      await runScript(root, 'scripts/webinar/sync-session.mjs', [id, '--emit-files', '--index', ...(env?.LKB_INDEX_PRODUCTION === '1' ? [PRODUCTION_FLAG] : [])], env, {signal: ctx?.signal});
+      await runScript(root, 'scripts/webinar/sync-session.mjs', [id, '--emit-files', '--index', '--grounded-notes', ...(env?.LKB_INDEX_PRODUCTION === '1' ? [PRODUCTION_FLAG] : [])], env, {signal: ctx?.signal});
       ctx?.signal?.throwIfAborted();
       const proof = validateIndexProof(dir, id);
       // Same marker the sequential path writes (processRecordingArtifacts report("done")); run-pipeline's complete() reads it.
