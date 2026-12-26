@@ -188,8 +188,13 @@ test("duration-bound actual long-session CLI probes original and extracted media
       const r = f.run(['session1'], {MEDIA_DURATION:'15',SPAN_DURATION:String(spanDuration),CAPTURED_TRANSCRIPT:SHORT_CAPTURE});
       assert.equal(r.status, 0, r.stderr);
       const next = JSON.parse(readFileSync(join(f.dir, 'turns.json')));
-      assert.equal(next[0].tEnd, Math.min(15, spanDuration));
-      assert.equal(next[0].speakerRef, 'spk:0'); assert.equal(next[0].text, SHORT_CAPTURE.slice('[00:00] spk:0: '.length));
+      // D-274/D-275: the bare [00:08] marker starts a second spk:0 turn.
+      assert.equal(next.length, 2);
+      assert.equal(next[0].tEnd, 8); assert.equal(next[1].tStart, 8);
+      assert.equal(next[1].tEnd, Math.min(15, spanDuration));
+      assert.equal(next[0].speakerRef, 'spk:0'); assert.equal(next[1].speakerRef, 'spk:0');
+      assert.equal(next[0].text, 'VDC controlled test. This generated voice is for an authorized private test.');
+      assert.equal(next[1].text, 'The video shows a changing pattern and a frame counter. Test number one.');
       validateTurns(next, 15, {tenantId:'tenant2',sessionId:'session1'});
       assert.deepEqual(next, immutableTranscriptTurns('tenant2','session1',next));
       assert.deepEqual(readFileSync(join(f.dir,'.transcript-history',createHash('sha256').update(before).digest('hex')+'.json')),before);

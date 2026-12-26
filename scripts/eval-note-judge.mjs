@@ -46,6 +46,8 @@ if (val("--chain")) chains["note-judge"] = val("--chain").split(",").map((s) => 
 if (!chains["note-judge"]?.length) { console.error("refused: no note-judge route configured"); process.exit(2); }
 const providers = {
   gemini: new GeminiProvider(realTransport, { apiKey: process.env.GEMINI_API_KEY ?? "" }),
+  "gemini-flash": new GeminiProvider(realTransport, { apiKey: process.env.GEMINI_API_KEY ?? "", model: "gemini-3.8-flash", thinkingLevel: "low", name: "gemini-flash" }),
+  "gemini-flash-lite": new GeminiProvider(realTransport, { apiKey: process.env.GEMINI_API_KEY ?? "", model: "gemini-3.5-flash-lite", thinkingLevel: "minimal", name: "gemini-flash-lite" }),
   "claude-code": new ClaudeCodeProvider(realTransport),
   ollama: new OllamaProvider(realTransport, { baseUrl: process.env.OLLAMA_BASE_URL }),
 };

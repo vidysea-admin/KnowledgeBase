@@ -1,4 +1,4 @@
-// D-265 W4: idle decision + deploy flow for scripts/deploy/bot-pool-update.sh, and the shape of cloudbuild.bot.yaml.
+// D-265 W4: idle decision + deploy flow for scripts/deploy/bot-pool-update.sh, and the shape of docker/meeting-bot/cloudbuild.yaml.
 // gcloud is a stub on PATH (never the real one). Run: node --test scripts/deploy/bot-pool-update.test.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -9,7 +9,7 @@ import { delimiter, join } from "node:path";
 
 const fwd = (p) => p.split("\\").join("/");
 const SCRIPT = fwd(new URL("./bot-pool-update.sh", import.meta.url).pathname).replace(/^\/([A-Za-z]:)/, "$1");
-const YAML = readFileSync(new URL("../../cloudbuild.bot.yaml", import.meta.url), "utf8");
+const YAML = readFileSync(new URL("../../docker/meeting-bot/cloudbuild.yaml", import.meta.url), "utf8");
 const REPO = "asia-south1-docker.pkg.dev/vidysea-prod/cloud-run-source-deploy/lkb-bot";
 const L = (t, msg) => `2026-11-28T${t}Z\t${msg}`;
 const claimed = (id, t = "10:00:00") => L(t, `[send-now-queue] claimed ${id} (meet)`);
@@ -234,7 +234,7 @@ test("invalid BOT_DEPLOY_POLL_S is refused", () => {
   }
 });
 
-test("cloudbuild.bot.yaml: shape", () => {
+test("docker/meeting-bot/cloudbuild.yaml: shape", () => {
   assert.match(YAML, /machineType: E2_HIGHCPU_8/);
   assert.match(YAML, /^timeout: 5400s$/m);
   assert.match(YAML, /^ {4}timeout: 3300s$/m, "Deploy step: _MAX_WAIT_S 2400 + 900 reserve");

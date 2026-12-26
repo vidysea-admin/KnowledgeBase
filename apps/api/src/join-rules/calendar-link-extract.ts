@@ -17,11 +17,14 @@
  *   3. Location is judged first: exactly one distinct join identity -> it; two or more -> ambiguous.
  *   4. Else description: one distinct identity -> it. Several: keep those on the same platform as any recognised
  *      link found in the location; exactly one left -> it; otherwise ambiguous (no url, issue "ambiguous").
+ *   4b. Teams writes one new-style invite with two links (`/meet/<number>` and its thread "System reference"): exactly
+ *      one of each and nothing else is one meeting, and the thread link is returned.
  *   5. No join link but a registration link -> no url, issue "registration-only".
  * Pure, no I/O, never throws, never logs, never echoes the text it scans.
  */
 export type MeetingLinkIssue = "ambiguous" | "registration-only" | "host-start-link";
-export interface EventLinkInput { conferenceUrl?: string; location?: unknown; description?: unknown }
+/** `manyMeetings`: free mail text may speak of several meetings, so a Teams link pair in it is not taken as one. */
+export interface EventLinkInput { conferenceUrl?: string; location?: unknown; description?: unknown; manyMeetings?: boolean }
 export interface EventLinkResult { url?: string; source?: "conference" | "location" | "description"; issue?: MeetingLinkIssue }
 
 export const MAX_SCAN_CHARS = 100_000;
@@ -175,9 +178,16 @@ function scan(field: unknown): { joins: Join[]; regs: string[]; hosts: string[];
   return res;
 }
 
+/** Rule 4b: the thread link of a Teams `/meet/` + thread pair, else the joins unchanged. */
+function pairTeams(joins: Join[]): Join[] {
+  const thread = joins.find(j => j.id.startsWith("teams:thread:"));
+  return joins.length === 2 && thread && joins.some(j => j.id.startsWith("teams:meet:")) ? [thread] : joins;
+}
+
 export function resolveEventMeetingLink(ev: EventLinkInput): EventLinkResult {
   if (ev.conferenceUrl !== undefined && ev.conferenceUrl !== "") return { url: ev.conferenceUrl, source: "conference" };
   const loc = scan(ev.location), desc = scan(ev.description);
+  if (!ev.manyMeetings) { loc.joins = pairTeams(loc.joins); desc.joins = pairTeams(desc.joins); }
   const pick = (j: Join, source: "location" | "description"): EventLinkResult => j.conflict ? { issue: "ambiguous" } : { url: j.url, source };
   if (loc.joins.length === 1) return pick(loc.joins[0]!, "location");
   if (loc.joins.length > 1) return { issue: "ambiguous" };
@@ -188,4 +198,44 @@ export function resolveEventMeetingLink(ev: EventLinkInput): EventLinkResult {
   }
   if (loc.hosts.length + desc.hosts.length > 0) return { issue: "host-start-link" };
   return loc.regs.length + desc.regs.length > 0 ? { issue: "registration-only" } : {};
+}
+
+export interface InviteFile { text: string; reply: boolean; cancelled: boolean; startTime?: string; endTime?: string }
+const WINDOWS_ZONES: Record<string, string> = {
+  "india standard time": "Asia/Kolkata", "utc": "UTC", "gmt standard time": "Europe/London", "w. europe standard time": "Europe/Berlin",
+  "eastern standard time": "America/New_York", "central standard time": "America/Chicago", "pacific standard time": "America/Los_Angeles",
+  "singapore standard time": "Asia/Singapore", "arabian standard time": "Asia/Dubai",
+};
+
+/** One DTSTART/DTEND as an instant: UTC, or a wall time in a named zone. No zone, unknown zone or all-day -> undefined. */
+function inviteInstant(event: string, field: "DTSTART" | "DTEND"): string | undefined {
+  const m = new RegExp(`^${field}((?:;[A-Z-]+=(?:"[^"\\r\\n]*"|[^;:"\\r\\n]*))*):(\\d{4})(\\d\\d)(\\d\\d)T(\\d\\d)(\\d\\d)(\\d\\d)(Z?)\\s*$`, "im").exec(event);
+  if (!m) return undefined;
+  const wall = `${m[2]}-${m[3]}-${m[4]}T${m[5]}:${m[6]}:${m[7]}.000Z`, local = Date.parse(wall);
+  if (!Number.isFinite(local) || new Date(local).toISOString() !== wall) return undefined;
+  if (m[8]) return wall;
+  const name = /;TZID=(?:"([^"]*)"|([^;:]*))/i.exec(m[1]!), zone = (name?.[1] ?? name?.[2] ?? "").trim();
+  const timeZone = WINDOWS_ZONES[zone.toLowerCase()] ?? (/^[A-Za-z_]+(?:\/[A-Za-z_+-]+)+$/.test(zone) ? zone : undefined);
+  if (!timeZone) return undefined;
+  try {
+    const clock = new Intl.DateTimeFormat("sv-SE", { timeZone, dateStyle: "short", timeStyle: "medium" });
+    const wallAt = (instant: number) => Date.parse(clock.format(instant).replace(" ", "T") + "Z");
+    let instant = local;
+    for (let i = 0; i < 2; i++) instant += local - wallAt(instant);
+    if (wallAt(instant - 3600000) === local || wallAt(instant + 3600000) === local) return undefined; // the hour clocks repeat
+    return wallAt(instant) === local ? new Date(instant).toISOString() : undefined;
+  } catch { return undefined; }
+}
+
+/** Calendar files of one mail. A time is given only when every event in them is the same single, non-repeating slot. */
+export function readInvites(files: string[]): InviteFile | undefined {
+  if (!files.length) return undefined;
+  const text = files.map(file => file.replace(/\r?\n[ \t]/g, "")).join("\n");
+  // Split, never a lazy match: unclosed events in a crafted file must not cost a rescan each.
+  const events = text.split(/^BEGIN:VEVENT[ \t\r]*$/im).slice(1).map(event => event.split(/^END:VEVENT/im, 2)), bodies = events.slice(0, 50).map(event => event[0]!);
+  const slots = bodies.map(event => ({ startTime: inviteInstant(event, "DTSTART"), endTime: inviteInstant(event, "DTEND") })), first = slots[0];
+  const single = first?.startTime && events.length <= 50 && events.every(event => event.length === 2) && !bodies.some((event, i) => /^(?:RRULE|RDATE)[;:]/im.test(event) || /^DTEND[;:]/im.test(event) && !slots[i]!.endTime) &&
+    slots.every(slot => slot.startTime === first.startTime && slot.endTime === first.endTime) && (!first.endTime || first.endTime > first.startTime);
+  return { text, reply: /^METHOD:(?:REPLY|COUNTER|DECLINECOUNTER|REFRESH)\s*$/im.test(text),
+    cancelled: /^(?:METHOD|STATUS)(?:;[^:\r\n]*)?:(?:CANCEL|CANCELLED)\s*$/im.test(text), ...(single ? { startTime: first.startTime, ...(first.endTime ? { endTime: first.endTime } : {}) } : {}) };
 }

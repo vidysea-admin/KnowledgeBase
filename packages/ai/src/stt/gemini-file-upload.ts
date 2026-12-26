@@ -117,7 +117,18 @@ function parseTimestamp(hours: string | undefined, minutes: string, seconds: str
 // contains its own colon with no following space, so a naive "first colon" split would wrongly
 // cut it at "spk". The timestamp itself matches EITHER `[MM:SS]` (2 groups) OR `[H:MM:SS]`
 // (3 groups, optional middle `(?:(\d{1,2}):)?` group) — see parseTimestamp's doc comment.
-const TIMESTAMP_MARKER_RE = /\[(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\]\s*(.+?):\s+/g;
+const TIMESTAMP_MARKER_RE = /\[(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\]/g;
+// D-274: the speaker label is read from the start of each marker's own segment only, so it can never run past the
+// next marker. A label stops at the first ": " on its line ("spk:1" keeps its inner colon, as before).
+const SPEAKER_LABEL_RE = /^\s*([^\n]+?):\s+/;
+// D-274 review: with bare markers first-class, "[00:10] So the point is: we go" must not yield the speaker
+// "So the point is" (which later bare markers would then inherit). A label is accepted only when it looks like a
+// name: 1-5 words, each starting with a capital, a digit or a caseless letter (e.g. Devanagari), or "spk:N".
+function looksLikeSpeakerLabel(label: string): boolean {
+  const words = label.split(/\s+/).filter(Boolean);
+  return words.length >= 1 && words.length <= 5
+    && words.every(w => /^spk:\d+$/i.test(w) || /^[\p{Lu}\p{Lo}\p{N}]/u.test(w));
+}
 
 /**
  * Parses `[MM:SS] SpeakerName: text` markers into `Turn[]` — matches anywhere in the text, not
@@ -147,17 +158,24 @@ export function parseDiarizedTranscript(text: string, mediaDurationSeconds?: num
 
   for (let i = 0; i < matches.length; i++) {
     const match = matches[i]!;
-    const [, hours, mm, ss, speaker] = match;
+    const [, hours, mm, ss] = match;
     const contentStart = match.index + match[0].length;
     const contentEnd = i + 1 < matches.length ? matches[i + 1]!.index : text.length;
-    let turnText = text.slice(contentStart, contentEnd).trim();
-    let speakerRef = speaker!.trim();
-
-    if (speakerRef.length >= MAX_PLAUSIBLE_SPEAKER_LABEL_LENGTH) {
-      turnText = `${speakerRef}: ${turnText}`.trim();
-      speakerRef = lastPlausibleSpeaker;
-    } else {
+    const segment = text.slice(contentStart, contentEnd);
+    // D-274 (live 2026-12-06): a bare "[MM:SS] text" marker with no "Name: " still starts its own turn and inherits the
+    // previous speaker. Before, such markers were not markers at all: 17 minutes of "[MM:SS] yeah" filler over silence
+    // stayed inside one 0-30 s turn, hidden from the repeated-turn hallucination check.
+    const label = SPEAKER_LABEL_RE.exec(segment);
+    const candidate = label?.[1]?.trim() ?? "";
+    let speakerRef: string;
+    let turnText: string;
+    if (label && candidate && candidate.length < MAX_PLAUSIBLE_SPEAKER_LABEL_LENGTH && looksLikeSpeakerLabel(candidate)) {
+      speakerRef = candidate;
       lastPlausibleSpeaker = speakerRef;
+      turnText = segment.slice(label[0].length).trim();
+    } else {
+      speakerRef = lastPlausibleSpeaker;
+      turnText = segment.trim();
     }
 
     if (!turnText) continue;
@@ -197,6 +215,9 @@ const DIARIZE_PROMPT = [
   // tEnd accurate throughout instead of relying on speaker changes that may never come.
   "Insert a fresh [MM:SS] marker at least every 15-20 seconds even when the same speaker keeps",
   "talking without interruption -- never let one turn span more than about 20 seconds.",
+  // D-274 (live 2026-12-06): over ~17 minutes of near-silence the model wrote "yeah" every ~10 s.
+  "Transcribe only speech that is actually audible. For silence, music, noise or an empty room write nothing at all;",
+  "never invent filler words (such as yeah, okay, hmm) or repeat earlier text to fill time.",
   "No headers, no summary, no commentary outside the transcript lines.",
 ].join(" ");
 

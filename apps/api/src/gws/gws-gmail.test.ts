@@ -342,7 +342,7 @@ test("large Gmail messages scan every bounded chunk and retain tail conflicts", 
   assert.equal(safe?.meetingUrl, first);
   const [conflict] = await scanBody(first + " filler ".repeat(20000) + second);
   assert.equal(conflict?.meetingUrl, undefined); assert.equal(conflict?.meetingLinkIssue, "ambiguous");
-  await assert.rejects(scanBody("filler ".repeat(150000) + first), /unavailable/);
+  const [tooLarge] = await scanBody("filler ".repeat(150000) + first); assert.equal(tooLarge?.meetingUrl, undefined); assert.equal(tooLarge?.evidenceIssue, "unresolved-body");
 });
 test("all inline MIME parts retain conflicting join identities and times", async () => {
   for (const mimeType of ["text/plain", "text/html"]) for (const sameLink of [false, true]) {
@@ -372,8 +372,9 @@ test("unresolved, malformed, excessive and unsupported MIME evidence cannot auth
   for (let i = 0; i < 14; i++) {const next = {mimeType: "multipart/mixed", parts: []}; tail.parts.push(next); tail = next;}
   for (const part of [{mimeType: "text/plain", body: {attachmentId: "unsafe&bad"}}, {mimeType: "text/html", body: {attachmentId: "missing"}},
     {mimeType: "text/plain", body: {data: "%%%"}}, nested, {mimeType: "multipart/mixed", parts: Array(65).fill(join)}]) {
-    await assert.rejects(scanGmailForMeetingCandidates(10, async args => JSON.stringify(args.includes("list") ? {messages: [{id: "parts"}]} : args.includes("attachments") ? {error: {}} :
-      {id: "parts", payload: {headers: [{name: "From", value: "host@example.org"}, {name: "Subject", value: "Webinar invitation"}], mimeType: "multipart/mixed", parts: [join, part]}}), {}), /Gmail discovery unavailable/);
+    const [row] = await scanGmailForMeetingCandidates(10, async args => JSON.stringify(args.includes("list") ? {messages: [{id: "parts"}]} : args.includes("attachments") ? {error: {}} :
+      {id: "parts", payload: {headers: [{name: "From", value: "host@example.org"}, {name: "Subject", value: "Webinar invitation"}], mimeType: "multipart/mixed", parts: [join, part]}}), {});
+    assert.equal(row?.evidenceIssue, "unresolved-body"); assert.equal(row?.meetingUrl, undefined); assert.equal(row?.startTime, undefined);
   }
 });
 
@@ -386,13 +387,13 @@ test("summary is trusted callback data and accounts for sender and unresolved re
       return JSON.stringify({id: p.id, payload: {headers: p.id === "b" ? [] : [{name: "From", value: "host@example.org"}],
         mimeType: "text/plain", body: broken && p.id === "a" ? {attachmentId: "unsafe&bad"} : {data: b64url("Join webinar https://meet.google.com/abc-defg-hij")}}});
     }, options);
-    if (broken) await assert.rejects(work, /^Error: Gmail discovery unavailable$/); else {const rows = await work; assert.equal(rows.length, 1); assert.deepEqual(Object.keys(rows), ["0"]);}
-    assert.deepEqual(summary, {listed: 2, fetched: 2, candidates: broken ? 0 : 1, excludedNonMeeting: 0, excludedInternal: 0, refusedSender: 1, incompleteMessages: 1, complete: !broken});
+    const rows = await work; assert.equal(rows.length, broken ? 0 : 1); if (!broken) { assert.deepEqual(Object.keys(rows), ["0"]);}
+    assert.deepEqual(summary, {listed: 2, fetched: 2, candidates: broken ? 0 : 1, excludedNonMeeting: 0, excludedInternal: 0, refusedSender: 1, incompleteMessages: 1, complete: true});
   }
 });
 
-test("unsupported attachment invitations are explicit non-joinable refusals and later batches still run", async () => {
-  let summary: any; let fetched = 0; const rows = await scanGmailForMeetingCandidates(10, async args => { const p = JSON.parse(args[args.indexOf("--params") + 1]!); if (args.includes("list")) return JSON.stringify({messages: [{id:"image"},{id:"calendar"},{id:"general"},{id:"valid"}]}); fetched++; return JSON.stringify({id:p.id,payload:{headers:[{name:"From",value:"host@example.org"},{name:"Subject",value:p.id === "general" ? "Product update" : "Webinar invitation"}],mimeType:"multipart/mixed",parts:[ {mimeType:"text/plain",body:{data:b64url("Join webinar https://meet.google.com/abc-defg-hij")}}, ...(p.id === "valid" ? [] : [{mimeType:p.id === "calendar" ? "text/calendar" : "image/png",body:{attachmentId:"opaque"}}]) ]}}); }, {batchSize:1,onSummary:s=>{summary=s;}}); assert.equal(fetched,4);assert.equal(rows.length,3);assert.equal(summary.excludedNonMeeting,1);assert.equal(summary.incompleteMessages,3);assert.equal(summary.complete,true); for(const row of rows.slice(0,2)){assert.equal(row.evidenceIssue,"unsupported-attachment");assert.equal(row.meetingUrl,undefined);assert.equal(row.startTime,undefined);} assert.equal(rows[2]?.meetingUrl,"https://meet.google.com/abc-defg-hij");assert.equal(rows[2]?.evidenceIssue,"unresolved-body");assert.equal(rows[2]?.startTime,undefined); });
+test("an image never hides a mail's own link; an unreadable invite file stays unscheduled; later batches still run", async () => {
+  let summary: any; let fetched = 0; const rows = await scanGmailForMeetingCandidates(10, async args => { const p = JSON.parse(args[args.indexOf("--params") + 1]!); if (args.includes("list")) return JSON.stringify({messages: [{id:"image"},{id:"calendar"},{id:"general"},{id:"valid"}]}); if (args.includes("attachments")) return JSON.stringify({data:b64url("not a calendar")}); fetched++; return JSON.stringify({id:p.id,payload:{headers:[{name:"From",value:"host@example.org"},{name:"Subject",value:p.id === "general" ? "Product update" : "Webinar invitation"}],mimeType:"multipart/mixed",parts:[ {mimeType:"text/plain",body:{data:b64url("Join webinar https://meet.google.com/abc-defg-hij")}}, ...(p.id === "valid" ? [] : [{mimeType:p.id === "calendar" ? "text/calendar" : "image/png",body:{attachmentId:"opaque"}}]) ]}}); }, {batchSize:1,onSummary:s=>{summary=s;}}); assert.equal(fetched,4);assert.deepEqual(rows.map(row=>row.messageId),["image","calendar","valid"]);assert.equal(summary.excludedNonMeeting,1);assert.equal(summary.incompleteMessages,3);assert.equal(summary.complete,true); for(const row of rows){assert.equal(row.meetingUrl,"https://meet.google.com/abc-defg-hij");assert.equal(row.evidenceIssue,"unresolved-body");assert.equal(row.startTime,undefined);} });
 
 test("yearless registration stays reviewable as unresolved evidence without guessed time or join URL",async()=>{
   const rows=await scanGmailForMeetingCandidates(10,async args=>JSON.stringify(args.includes("list")?{messages:[{id:"clickup"}]}:{id:"clickup",internalDate:String(Date.parse("2026-10-26T21:05:19Z")),payload:{headers:[{name:"From",value:"host@clickup.com"},{name:"Subject",value:"Less project setup. More getting things done."}],mimeType:"text/plain",body:{data:b64url("Join us. Tuesday, October 27, 12:00 PM PT / 3:00 PM ET. Save my spot https://links.example.org/click/opaque . Can't join us live? Register anyway, and we'll send you the recording after the event.")}}}),{}); assert.equal(rows.length,1);assert.equal(rows[0]?.startTime,undefined);assert.equal(rows[0]?.endTime,undefined);assert.equal(rows[0]?.evidenceIssue,"unresolved-body");assert.equal(rows[0]?.kind,undefined);assert.equal(rows[0]?.registrationOnly,true);assert.equal(rows[0]?.meetingLinkIssue,"registration-only");assert.equal(rows[0]?.meetingUrl,undefined);assert.equal(rows[0]?.registrationUrl,undefined);

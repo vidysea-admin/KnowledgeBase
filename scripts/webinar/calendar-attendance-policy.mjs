@@ -18,9 +18,19 @@ export function meetingKey(url) {
     if (meet) return 'meet:' + meet[1];
     const zoom = (u.hostname === 'zoom.us' || u.hostname.endsWith('.zoom.us')) && /^\/(?:j|w)\/(\d+)\/?$/.exec(u.pathname);
     if (zoom) return 'zoom:' + zoom[1];
+    const teams = u.hostname === 'teams.microsoft.com' && /^\/meet\/(\d{6,})\/?$/.exec(u.pathname);
+    if (teams) return 'teams:meet:' + teams[1];
     if (u.hostname === 'teams.microsoft.com' && u.pathname.startsWith('/l/meetup-join/')) return 'teams:' + decodeURIComponent(u.pathname).toLowerCase().replace(/\/+$/, '');
   } catch { /* not a URL */ }
   return undefined;
+}
+/** Teams prints one meeting as /meet/<n> in mail and as a thread link in the calendar, and nothing maps one to the other:
+ *  two forms count as one meeting when they start together, so a declined or already taken meeting is never joined twice. */
+export const TEAMS_FORMS_MS = 15 * 60000;
+export function sameMeeting(a, b) {
+  if (!a.key || !b.key) return false;
+  const forms = a.key.startsWith('teams:') && b.key.startsWith('teams:') && a.key.startsWith('teams:meet:') !== b.key.startsWith('teams:meet:');
+  return (forms || a.key === b.key) && Math.abs(a.start - b.start) <= (forms ? TEAMS_FORMS_MS : MAIL_SAME_MEETING_MS);
 }
 /** A mail session uses the reconciler's key for that mail row, so state rows and stop transitions line up. */
 export function mailSessionKey(url, startTime) {
@@ -29,6 +39,8 @@ export function mailSessionKey(url, startTime) {
 }
 /** Longest meeting a mail link may hold a capture slot for (mail text can claim 12:01 AM - 11:59 PM). */
 export const MAIL_MAX_MS = 8 * 3600000;
+/** Zoom reminders and many webinar mails state a start and no end: they get this planned length. */
+export const MAIL_DEFAULT_MS = 90 * 60000;
 /** The one mail that stands for its meeting: the oldest received, then the smallest id, so it is stable across ticks. */
 export const mailOrder = (a, b) => String(a.receivedAt ?? '').localeCompare(String(b.receivedAt ?? '')) || String(a.id).localeCompare(String(b.id));
 
@@ -73,7 +85,7 @@ export function selectVerifiedCalendarMeetings(input, observationFor, trustedRul
   const internal = sender => { const domain = parseStrictEmail(sender)?.domain; return domain !== undefined && ownDomains.some(own => domain === own || domain.endsWith('.' + own)); };
   const now = Date.parse(input.now), lead = input.leadMinutes * 60000;
   if (!Number.isFinite(now) || !Number.isFinite(lead) || lead < 0 || lead > 15 * 60000) throw new Error('Invalid attendance timing');
-  const scheduled = new Set(input.alreadyScheduled), barriers = new Map(), skipped = [], eligible = [], seen = new Set();
+  const scheduled = new Set(input.alreadyScheduled), barriers = new Map(), skipped = [], eligible = [], seen = new Set(), linkOnly = new Set();
   for (const candidate of input.candidates) {
     const identity = candidate.meetingUrl && candidate.startTime && webinarIdentity(candidate.meetingUrl, candidate.startTime);
     const office = internal(candidate.senderEmail);
@@ -93,13 +105,13 @@ export function selectVerifiedCalendarMeetings(input, observationFor, trustedRul
     reason ??= internal(event.organizer) ? 'office-internal' : undefined;
     reason ??= identity && barriers.get(identity);
     // T-036: a link read from the invite's free text (any source but absent or "conference") is never attended automatically.
-    if (!reason && event.meetingUrlSource !== undefined && event.meetingUrlSource !== 'conference') reason = 'unverified-link-source';
+    if (!reason && event.meetingUrlSource !== undefined && event.meetingUrlSource !== 'conference') { reason = 'unverified-link-source'; linkOnly.add(event); }
     if (!reason && (!isDirectWebinarJoin(event.meetingUrl, event.startTime) || !identity)) reason = 'unsafe-join-link';
     const start = Date.parse(event.startTime), end = Date.parse(event.endTime);
     if (!reason && (!Number.isFinite(start) || !Number.isFinite(end) || end <= start)) reason = 'invalid-time';
     if (!reason && now >= end) reason = 'past';
     if (!reason && (scheduled.has(sessionKey) || seen.has(identity))) reason = 'duplicate-session';
-    if (!reason && mailRunning.some(row => row.key === meetingKey(event.meetingUrl) && Math.abs(row.start - start) <= MAIL_SAME_MEETING_MS)) reason = 'duplicate-session';
+    if (!reason && mailRunning.some(row => sameMeeting(row, {key: meetingKey(event.meetingUrl), start}))) reason = 'duplicate-session';
     if (reason) { skipped.push({...base, reason: reason === 'office-internal' ? 'rule-denied' : reason, ...(reason === 'office-internal' ? {detail: 'Skipped: office/internal'} : {})}); continue; }
     if (now < start - lead) continue;
     seen.add(identity); eligible.push({...base, startTime: event.startTime, endTime: event.endTime, meetingUrl: event.meetingUrl, sender: event.organizer, ...(event.description !== undefined ? {description: event.description} : {})});
@@ -112,22 +124,26 @@ export function selectVerifiedCalendarMeetings(input, observationFor, trustedRul
   // and one meeting is scheduled once. Refused mails are not listed as skips: in attendance mode every skip becomes an
   // operation row and an alert, and most mail is not a meeting (the daily mail report is unit U6).
   if (input.attendanceMode === 'all') {
-    const near = (a, b) => a.key === b.key && Math.abs(a.start - b.start) <= MAIL_SAME_MEETING_MS;
     const at = (url, startTime) => ({key: meetingKey(url), start: Date.parse(startTime)});
-    const calendarMeetings = input.calendarEvents.map(event => at(event.meetingUrl, event.startTime)).filter(row => row.key && Number.isFinite(row.start));
+    // The calendar approved these and refused only where the link was written; the authenticated mail with that link settles it.
+    const calendarMeetings = input.calendarEvents.filter(event => !linkOnly.has(event)).map(event => at(event.meetingUrl, event.startTime)).filter(row => row.key && Number.isFinite(row.start));
     const blocked = input.candidates.filter(row => row.status === 'rejected' || row.cancelled || row.registrationOnly || row.evidenceIssue !== undefined || internal(row.senderEmail))
       .map(row => at(row.meetingUrl, row.startTime)).filter(row => row.key && Number.isFinite(row.start));
     const taken = eligible.map(row => at(row.meetingUrl, row.startTime)).filter(row => row.key);
     for (const candidate of [...input.candidates].sort(mailOrder)) {
-      const meeting = at(candidate.meetingUrl, candidate.startTime), start = meeting.start, end = Date.parse(candidate.endTime);
-      if (!meeting.key || !Number.isFinite(start) || !Number.isFinite(end) || !stamp(candidate.startTime) || !stamp(candidate.endTime) || end <= start || end - start > MAIL_MAX_MS || now >= end) continue;
+      const meeting = at(candidate.meetingUrl, candidate.startTime), start = meeting.start;
+      const endTime = candidate.endTime ?? (Number.isFinite(start) ? new Date(start + MAIL_DEFAULT_MS).toISOString() : undefined), end = Date.parse(endTime);
+      if (!meeting.key || !Number.isFinite(start) || !Number.isFinite(end) || !stamp(candidate.startTime) || !stamp(endTime) || end <= start || end - start > MAIL_MAX_MS || now >= end) continue;
       if (candidate.status === 'rejected' || candidate.cancelled || candidate.registrationOnly || candidate.evidenceIssue !== undefined) continue;
       if (internal(candidate.senderEmail) || candidate.senderAuthenticated !== true || !isDirectWebinarJoin(candidate.meetingUrl, candidate.startTime)) continue;
-      if (mailRunning.some(row => near(row, meeting)) || calendarMeetings.some(row => near(row, meeting)) || blocked.some(row => near(row, meeting)) || taken.some(row => near(row, meeting))) continue;
+      if (mailRunning.some(row => sameMeeting(row, meeting)) || calendarMeetings.some(row => sameMeeting(row, meeting)) || blocked.some(row => sameMeeting(row, meeting)) || taken.some(row => sameMeeting(row, meeting))) continue;
       const sessionKey = mailSessionKey(candidate.meetingUrl, candidate.startTime);
       if (!sessionKey || scheduled.has(sessionKey) || now < start - lead) continue;
       taken.push(meeting);
-      eligible.push({sessionKey, source: 'gmail', sourceId: candidate.id, title: candidate.title, startTime: candidate.startTime, endTime: candidate.endTime, meetingUrl: candidate.meetingUrl, sender: candidate.senderEmail});
+      for (const event of linkOnly) if (sameMeeting(at(event.meetingUrl, event.startTime), meeting)) {
+        const row = skipped.findIndex(skip => skip.source === 'calendar' && skip.sourceId === event.id); if (row !== -1) skipped.splice(row, 1);
+      }
+      eligible.push({sessionKey, source: 'gmail', sourceId: candidate.id, title: candidate.title, startTime: candidate.startTime, endTime, meetingUrl: candidate.meetingUrl, sender: candidate.senderEmail});
     }
   }
   eligible.sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime) || Date.parse(b.endTime) - Date.parse(a.endTime));

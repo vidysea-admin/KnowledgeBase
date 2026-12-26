@@ -5,7 +5,10 @@ import { outputAssessmentDigest } from "./assessment.js";
 function json(result: CompleteResult): unknown {
   if (result.json !== undefined) return result.json;
   if (result.text.length > 100000) throw new OutputError("unavailable", 502);
-  try { return JSON.parse(result.text); } catch { throw new OutputError("unavailable", 502); }
+  // Gemini fences its JSON. Only a reply that is wholly one JSON value (bare or in one fence) counts: digging JSON out of prose could read a quoted example as an approval.
+  const fenced = /^\s*```(?:json)?\s*([\s\S]*?)\s*```\s*$/i.exec(result.text);
+  try { return JSON.parse(fenced ? fenced[1]! : result.text) as unknown; }
+  catch { throw new OutputError("unavailable", 502); }
 }
 async function modelCall(deps: OutputDeps, tenantId: string, job: Job, assess = false): Promise<CompleteResult> {
   let timer: ReturnType<typeof setTimeout> | undefined;
